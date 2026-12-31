@@ -1,4 +1,11 @@
-// Command migrate applies the embedded goose migrations: migrate [up|down|status|reset].
+// Command migrate manages the database schema: migrate [up|create|seed|down|status|reset].
+//
+//	up      applies the migrations that are missing; they may create, change or delete things
+//	create  creates only the tables that don't exist, without data; changes nothing that exists
+//	seed    adds the starting data (plans, models, prices, settings); existing rows stay as they are
+//	down    undoes the last migration; reset undoes all of them, which deletes every table
+//	status  lists the migrations
+//
 // It uses APP_CONFIG db.migrator_dsn (falls back to db.dsn). On Supabase use the direct or session
 // connection (port 5432) for migrations, never the transaction pooler.
 //
@@ -67,6 +74,9 @@ func run(ctx context.Context, cmd string) (version int64, err error) {
 		return 0, err
 	}
 	cc.DefaultQueryExecMode = pgx.QueryExecModeExec // safe behind any pooler
+	if cmd == "create" || cmd == "seed" {
+		return runBaseline(ctx, cc, cmd)
+	}
 	var db *sql.DB = stdlib.OpenDB(*cc)
 	defer db.Close()
 	goose.SetBaseFS(migrations.FS)

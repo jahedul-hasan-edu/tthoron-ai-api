@@ -1,6 +1,7 @@
 # Database tables
 
 The system has 35 tables, all in the `app` schema (as of migration 0012). This page says what each one is for.
+In Supabase's Table Editor, choose `app` in the schema list to see them.
 
 **Units:** money is in poisha (100 poisha = ৳1). Credits are in millicredits, `_mc` (1,000 = 1 credit).
 
