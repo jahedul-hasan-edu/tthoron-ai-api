@@ -5,7 +5,7 @@
     python deploy/aws/migrate_db.py --from-aws /tthoron/dev/app-config:1
                                                     also bring the data from the database in those stored settings
                                                     (:1 = version 1)
-    python deploy/aws/migrate_db.py --from-env-file old.env
+    python deploy/aws/migrate_db.py --from-env-file .env.old
                                                     the same, from the database in another .env file
 
 Bringing data: the old database is only read, and the new one must not have the app's tables yet. Nothing is

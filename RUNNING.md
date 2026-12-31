@@ -25,6 +25,15 @@ Local Postgres used in development is a portable PostgreSQL 17 in `backend-api/.
 With a working Docker (Linux containers), `docker compose -f docker-compose.dev.yml up -d` gives
 Postgres on 5433 and Redis on 6380 instead.
 
+## Tests
+
+`go test ./...` skips the database tests unless these point at a migrated **local** Postgres:
+
+```powershell
+$env:TEST_DB_DSN = $env:ADMIN_TEST_DSN = "postgres://postgres:postgres@localhost:5433/tthoron?sslmode=disable"
+go test ./...
+```
+
 ## API docs (Swagger UI)
 
 With `app.env` `local` or `dev`, each listener serves Swagger UI for its own API:

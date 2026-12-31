@@ -1,61 +1,56 @@
-# Backend (Go API)
+# tthoron API
 
-## Setup
+## Prerequisites
 
-Requires Go 1.27+ and PostgreSQL 14+.
+- Go 1.27+
+- PostgreSQL 14+, or Docker to run it locally
+- To migrate to another database: Python 3 and the PostgreSQL client tools (`psql`, `pg_dump`). To use the settings stored on AWS, also the AWS CLI.
 
-Start Postgres on port 5433, using one of these:
+## Setup and run
 
-```powershell
-# portable copy in this folder
-.\.tools\pgsql\bin\pg_ctl.exe -D .\.pgdata -l .tools\pg.log -o "-p 5433 -c listen_addresses=localhost" start
-# or Docker
-docker compose -f docker-compose.dev.yml up -d
-```
+1. Start a local database (port 5433), or use your own:
 
-## Configure
+   ```powershell
+   docker compose -f docker-compose.dev.yml up -d postgres
+   ```
 
-All settings live in one variable, `APP_CONFIG` (a JSON object), in `backend-api/.env`, the backend's own env file (the web and mobile apps have theirs):
+2. Create `.env` and generate the secrets:
 
-```powershell
-Copy-Item .env.example .env
-go run ./cmd/keygen
-```
+   ```powershell
+   Copy-Item .env.example .env
+   go run ./cmd/keygen
+   ```
 
-- Paste the values `keygen` prints into the matching `APP_CONFIG` fields.
-- Check that `db.dsn` matches your database.
+   Paste the printed values into `APP_CONFIG` in `.env`, and set `db.dsn` to your database. All fields: [RUNNING.md](RUNNING.md#app_config-fields).
 
-With `app.env` `"local"`, sign-in codes are shown on screen, payments use a test checkout, and chats get a fake reply. Fill these fields to turn on the real services (all fields: [RUNNING.md](RUNNING.md#app_config-fields)). AI providers are not configured here: set each provider's base URL and API key in the admin console (**Catalog → Providers**); they are stored in the database, the key encrypted with `providers.keys_key`.
+3. Create the tables, then start the API:
 
-| Real service | Fields |
-|---|---|
-| Email | `mail.resend_api_key`, `mail.from` |
-| SMS | `sms.smsnetbd_api_key` |
+   ```powershell
+   go run ./cmd/migrate up
+   go run ./cmd/api
+   ```
 
-Create the tables. Run it again after each pull:
+The API runs on `http://localhost:1000` and the admin API on `http://localhost:9090`.
+
+## Migrate
+
+After pulling changes, update the tables:
 
 ```powershell
 go run ./cmd/migrate up
 ```
 
-Create an admin for the console:
+To move to a new database, set its address as `db.dsn` in `.env` (on Supabase, the **Session pooler** address, port 5432), and update or remove `db.migrator_dsn` if it is set. Then:
 
 ```powershell
-go run ./cmd/admin create --email you@example.com --roles superadmin --name "Your Name"
+# test the connection, changes nothing
+python deploy/aws/migrate_db.py --check
+
+# create the tables only
+python deploy/aws/migrate_db.py
+
+# or create them and copy the data from the old database
+python deploy/aws/migrate_db.py --from-env-file .env.old
 ```
 
-## Run
-
-```powershell
-go run ./cmd/api
-```
-
-- API: `http://localhost:1000` (`/healthz` returns `{"ok":true}`)
-- Admin API: `http://localhost:9090`
-
-Tests: `go test ./...`. The database tests are skipped unless `TEST_DB_DSN` (and `ADMIN_TEST_DSN`) point at a migrated **local** Postgres:
-
-```powershell
-$env:TEST_DB_DSN = $env:ADMIN_TEST_DSN = "postgres://postgres:postgres@localhost:5433/tthoron?sslmode=disable"
-go test ./...
-```
+`.env.old` is a copy of the `.env` that names the old database. For AWS, see [deploy/aws/README.md](deploy/aws/README.md#migrate-to-a-new-database).
