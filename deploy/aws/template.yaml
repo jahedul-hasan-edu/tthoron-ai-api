@@ -1,0 +1,365 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  tthoron API on AWS Lambda: public API, admin API, periodic jobs and database migrations. The database is
+  Supabase Postgres, outside this stack. See deploy/aws/README.md.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
+Parameters:
+  ArtifactsBucket:
+    Type: String
+    Description: Bucket from bootstrap.yaml.
+  ApiCodeKey:
+    Type: String
+    Description: Package of cmd/api, from build.py (used by the public and the admin function).
+  JobsCodeKey:
+    Type: String
+  MigrateCodeKey:
+    Type: String
+  AppEnv:
+    Type: String
+    AllowedValues: [dev, staging, production]
+    Description: >-
+      app.env. "dev" returns sign-in codes in responses and allows the fake chat provider and fake payments, so
+      never combine it with a public ApiAllowedCidrs.
+  ConfigParameter:
+    Type: String
+    AllowedPattern: ^/[a-zA-Z0-9_./-]+$
+    Description: Parameter Store SecureString that holds the APP_CONFIG JSON. Created outside this stack (put_config.py).
+  ApiAllowedCidrs:
+    Type: CommaDelimitedList
+    Description: Networks that may call the public API. 0.0.0.0/0 opens it to everyone.
+  AdminAllowedCidrs:
+    Type: CommaDelimitedList
+    Description: Networks that may call the admin API.
+  Boundary:
+    Type: String
+    Description: Permissions boundary for every role of this stack (bootstrap.yaml).
+  RolloutRole:
+    Type: String
+    Description: The role with which CodeDeploy shifts traffic (bootstrap.yaml).
+  JobsSchedule:
+    Type: String
+    AllowedValues: [ENABLED, DISABLED]
+    Default: ENABLED
+
+Rules:
+  DevIsNotPublic:
+    RuleCondition: !Equals [!Ref AppEnv, dev]
+    Assertions:
+      - Assert: !Not [{ "Fn::Contains": [!Ref ApiAllowedCidrs, 0.0.0.0/0] }]
+        AssertDescription: AppEnv dev returns sign-in codes in responses; it can't be open to everyone.
+
+Globals:
+  Function:
+    Runtime: provided.al2023
+    Architectures: [x86_64]
+    Handler: bootstrap
+    MemorySize: 512
+    PermissionsBoundary: !Ref Boundary
+    Environment:
+      Variables:
+        APP_ENV: !Ref AppEnv
+        APP_CONFIG_SSM_PARAMETER: !Ref ConfigParameter
+        DB_MAX_CONNS: "2" # one request at a time per instance
+
+Resources:
+  # ── public API ──────────────────────────────────────────────────────────
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Public API (cmd/api, app.serve=api)
+      AutoPublishAlias: live
+      AutoPublishAliasAllProperties: true # a changed setting is a new version too, so it can be rolled back
+      CodeUri: { Bucket: !Ref ArtifactsBucket, Key: !Ref ApiCodeKey }
+      # A reply may run 10 minutes (maxRunDuration in internal/modules/chat), then it is stored and charged.
+      Timeout: 720
+      Layers: [!Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:753240598075:layer:LambdaAdapterLayerX86:30"] # Lambda Web Adapter 1.1.0
+      LoggingConfig: { LogGroup: !Ref ApiLogs }
+      DeploymentPreference: # 10% of the requests for 5 minutes, then all; running replies finish on the old version
+        Type: Canary10Percent5Minutes
+        Role: !Ref RolloutRole
+        Alarms: [!Ref ApiCrashes, !Ref ApiServerErrors]
+        Hooks: { PreTraffic: !Ref SmokeTest }
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ConfigParameter}"
+      Environment:
+        Variables:
+          APP_SERVE: api
+          HTTP_ADDR: ":8080"
+          AWS_LWA_PORT: "8080"
+          AWS_LWA_READINESS_CHECK_PATH: /healthz
+          AWS_LWA_INVOKE_MODE: response_stream
+
+  ApiLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { RetentionInDays: 30 }
+
+  Api:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub "${AWS::StackName}-api"
+      StageName: live
+      EndpointConfiguration: { Type: REGIONAL } # edge-optimized endpoints cut a stream after 30 idle seconds
+      MethodSettings:
+        - { ResourcePath: "/*", HttpMethod: "*", ThrottlingRateLimit: 50, ThrottlingBurstLimit: 100, MetricsEnabled: true }
+      DefinitionBody:
+        openapi: 3.0.1
+        info: { title: !Sub "${AWS::StackName}-api", version: "1" }
+        x-amazon-apigateway-policy:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Principal: "*"
+              Action: execute-api:Invoke
+              Resource: execute-api:/*
+              Condition: { IpAddress: { aws:SourceIp: !Ref ApiAllowedCidrs } }
+        paths:
+          /{proxy+}:
+            x-amazon-apigateway-any-method:
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                responseTransferMode: STREAM
+                timeoutInMillis: 720000
+                uri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2021-11-15/functions/${ApiFunction.Alias}/response-streaming-invocations"
+
+  ApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ApiFunction.Alias
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*"
+
+  # ── admin API ───────────────────────────────────────────────────────────
+  AdminFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Admin API (cmd/api, app.serve=admin)
+      AutoPublishAlias: live
+      AutoPublishAliasAllProperties: true
+      CodeUri: { Bucket: !Ref ArtifactsBucket, Key: !Ref ApiCodeKey }
+      Timeout: 60
+      Layers: [!Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:753240598075:layer:LambdaAdapterLayerX86:30"]
+      LoggingConfig: { LogGroup: !Ref AdminLogs }
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ConfigParameter}"
+      Environment:
+        Variables:
+          APP_SERVE: admin
+          ADMIN_ADDR: ":8080"
+          ADMIN_ALLOWED_CIDRS: !Join [",", !Ref AdminAllowedCidrs] # checked again by the app itself
+          AWS_LWA_PORT: "8080"
+          AWS_LWA_READINESS_CHECK_PATH: /healthz
+          AWS_LWA_INVOKE_MODE: response_stream
+
+  AdminLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { RetentionInDays: 30 }
+
+  AdminApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub "${AWS::StackName}-admin"
+      StageName: live
+      EndpointConfiguration: { Type: REGIONAL }
+      MethodSettings:
+        - { ResourcePath: "/*", HttpMethod: "*", ThrottlingRateLimit: 20, ThrottlingBurstLimit: 40, MetricsEnabled: true }
+      DefinitionBody:
+        openapi: 3.0.1
+        info: { title: !Sub "${AWS::StackName}-admin", version: "1" }
+        x-amazon-apigateway-policy:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Principal: "*"
+              Action: execute-api:Invoke
+              Resource: execute-api:/*
+              Condition: { IpAddress: { aws:SourceIp: !Ref AdminAllowedCidrs } }
+        paths:
+          /{proxy+}:
+            x-amazon-apigateway-any-method:
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                responseTransferMode: STREAM
+                timeoutInMillis: 60000
+                uri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2021-11-15/functions/${AdminFunction.Alias}/response-streaming-invocations"
+
+  AdminPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref AdminFunction.Alias
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${AdminApi}/*"
+
+  # ── periodic jobs ───────────────────────────────────────────────────────
+  JobsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Periodic maintenance (cmd/jobs), every minute
+      AutoPublishAlias: live
+      AutoPublishAliasAllProperties: true
+      CodeUri: { Bucket: !Ref ArtifactsBucket, Key: !Ref JobsCodeKey }
+      Timeout: 300
+      LoggingConfig: { LogGroup: !Ref JobsLogs }
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ConfigParameter}"
+      EventInvokeConfig: { MaximumRetryAttempts: 0 } # the next minute runs them again
+      Environment:
+        Variables:
+          APP_SERVE: api # serves nothing; the jobs need none of the admin secrets
+      Events:
+        EveryMinute:
+          Type: ScheduleV2
+          Properties:
+            Name: !Sub "${AWS::StackName}-jobs" # SAM's default is the same in every stack
+            # cron, not rate: the 5- and 60-minute jobs look at the minute of the hour.
+            ScheduleExpression: cron(* * * * ? *)
+            FlexibleTimeWindow: { Mode: "OFF" }
+            State: !Ref JobsSchedule
+            PermissionsBoundary: !Ref Boundary
+            RetryPolicy: { MaximumRetryAttempts: 0, MaximumEventAgeInSeconds: 60 }
+
+  JobsLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { RetentionInDays: 30 }
+
+  # ── migrations ──────────────────────────────────────────────────────────
+  # Invoked by hand or by the release pipeline with {"command": "up"} or {"command": "status"}.
+  MigrateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Database migrations (cmd/migrate)
+      CodeUri: { Bucket: !Ref ArtifactsBucket, Key: !Ref MigrateCodeKey }
+      Timeout: 300
+      LoggingConfig: { LogGroup: !Ref MigrateLogs }
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ConfigParameter}"
+      EventInvokeConfig: { MaximumRetryAttempts: 0 }
+
+  MigrateLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { RetentionInDays: 30 }
+
+  # ── gradual rollout of the public API ───────────────────────────────────
+  # Runs before a new version gets traffic. A failure here, or an alarm during the rollout, puts everything back.
+  SmokeTest:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "CodeDeployHook_${AWS::StackName}" # CodeDeploy may only call functions with this prefix
+      Description: Checks a new version of the public API before it gets traffic
+      Runtime: python3.13
+      Handler: index.handler
+      MemorySize: 128
+      Timeout: 60
+      LoggingConfig: { LogGroup: !Ref ApiLogs }
+      Environment:
+        Variables: { NEW_VERSION: !Ref ApiFunction.Version }
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-ApiFunction-*"
+            - Effect: Allow
+              Action: codedeploy:PutLifecycleEventHookExecutionStatus
+              Resource: !Sub "arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:deploymentgroup:${AWS::StackName}-*"
+      InlineCode: |
+        import json, os, boto3
+
+        def get(path):
+            event = {"resource": "/{proxy+}", "path": path, "httpMethod": "GET", "headers": {"Host": "smoke-test"},
+                     "multiValueHeaders": {"Host": ["smoke-test"]}, "queryStringParameters": None,
+                     "multiValueQueryStringParameters": None, "pathParameters": {"proxy": path[1:]}, "stageVariables": None,
+                     "requestContext": {"resourcePath": "/{proxy+}", "httpMethod": "GET", "path": path, "stage": "live",
+                                        "requestId": "smoke-test", "identity": {"sourceIp": "127.0.0.1"}},
+                     "body": None, "isBase64Encoded": False}
+            r = boto3.client("lambda").invoke(FunctionName=os.environ["NEW_VERSION"], Payload=json.dumps(event))
+            raw = r["Payload"].read()
+            if r.get("FunctionError"):
+                raise RuntimeError(f"{path}: the function failed")
+            status = json.loads(raw.split(b"\0" * 8)[0])["statusCode"]  # a streamed reply: metadata, 8 zero bytes, body
+            print(path, status)
+            if status != 200:
+                raise RuntimeError(f"{path}: status {status}")
+
+        def handler(event, context):
+            result = "Succeeded"
+            try:
+                get("/readyz")     # settings and database
+                get("/v1/models")  # schema
+            except Exception as e:
+                print("smoke test failed:", e)
+                result = "Failed"
+            if "DeploymentId" in event:
+                boto3.client("codedeploy").put_lifecycle_event_hook_execution_status(
+                    deploymentId=event["DeploymentId"], status=result,
+                    lifecycleEventHookExecutionId=event["LifecycleEventHookExecutionId"])
+            return result
+
+  ApiCrashes:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The public API function crashed or timed out
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - { Name: FunctionName, Value: !Ref ApiFunction }
+        - { Name: Resource, Value: !Sub "${ApiFunction}:live" }
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  ApiServerErrors:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The public API answered several requests with a 5xx status
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - { Name: ApiName, Value: !Sub "${AWS::StackName}-api" }
+        - { Name: Stage, Value: live }
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  ApiUrl:
+    Value: !Sub "https://${Api}.execute-api.${AWS::Region}.${AWS::URLSuffix}/live"
+  AdminUrl:
+    Value: !Sub "https://${AdminApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/live"
+  ApiFunction:
+    Value: !Ref ApiFunction
+  AdminFunction:
+    Value: !Ref AdminFunction
+  JobsFunction:
+    Value: !Ref JobsFunction
+  MigrateFunction:
+    Value: !Ref MigrateFunction

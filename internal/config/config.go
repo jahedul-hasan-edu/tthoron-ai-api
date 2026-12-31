@@ -1,5 +1,5 @@
 // Package config loads typed configuration from the APP_CONFIG environment variable (a JSON object;
-// backend-api/.env in local dev).
+// backend-api/.env in local dev), or from an AWS Systems Manager parameter holding the same JSON.
 package config
 
 import (
@@ -28,8 +28,17 @@ const (
 	PoolerTransaction PoolerMode = "transaction" // PgBouncer/Supavisor transaction mode (Supabase pooler :6543)
 )
 
+// Which APIs this process serves (app.serve).
+const (
+	ServeAll   = "all"
+	ServeAPI   = "api"   // public API only
+	ServeAdmin = "admin" // admin API only
+)
+
 type Config struct {
 	Env        string
+	Serve      string
+	Lambda     bool // running on AWS Lambda, behind the Lambda Web Adapter
 	HTTPAddr   string
 	PublicURL  string   // externally reachable base URL of this API (used for checkout links)
 	WebOrigins []string // CORS allowlist for the React web client
@@ -95,6 +104,7 @@ func (c Config) IsLocal() bool { return c.Env == "local" || c.Env == "dev" }
 // `default` applies when neither is set.
 type Env struct {
 	AppEnv     string `env:"APP_ENV" cfg:"app.env" default:"local"`
+	Serve      string `env:"APP_SERVE" cfg:"app.serve" default:"all"`
 	HTTPAddr   string `env:"HTTP_ADDR" cfg:"app.http_addr" default:":1000"`
 	PublicURL  string `env:"PUBLIC_URL" cfg:"app.public_url" default:"http://localhost:1000"`
 	WebOrigins string `env:"WEB_ORIGINS" cfg:"app.web_origins" default:"http://localhost:1001"`
@@ -112,7 +122,7 @@ type Env struct {
 	OTPPepper string `env:"OTP_PEPPER" cfg:"auth.otp_pepper"`
 
 	TrustedProxies     string `env:"TRUSTED_PROXIES" cfg:"app.trusted_proxies"`
-	AdminAddr          string `env:"ADMIN_ADDR" cfg:"admin.addr" default:":9090"`
+	AdminAddr          string `env:"ADMIN_ADDR" cfg:"admin.addr"` // empty = the same port as the API
 	AdminJWTSeed       string `env:"ADMIN_JWT_ED25519_SEED" cfg:"admin.jwt_ed25519_seed"`
 	AdminTOTPKey       string `env:"ADMIN_TOTP_KEY" cfg:"admin.totp_key"`
 	AdminAllowedCIDRs  string `env:"ADMIN_ALLOWED_CIDRS" cfg:"admin.allowed_cidrs"`
@@ -142,7 +152,11 @@ const ConfigVar = "APP_CONFIG"
 // and validates the values. Tools that need just a DSN use this directly.
 func ReadEnv() (Env, error) {
 	_ = godotenv.Load() // backend-api/.env (run from backend-api/); never overrides variables already set
-	obj, err := parseConfigJSON(os.Getenv(ConfigVar))
+	raw, err := configJSON()
+	if err != nil {
+		return Env{}, err
+	}
+	obj, err := parseConfigJSON(raw)
 	if err != nil {
 		return Env{}, err
 	}
@@ -281,6 +295,8 @@ func Load() (Config, error) {
 		return c, err
 	}
 	c.Env = e.AppEnv
+	c.Serve = e.Serve
+	c.Lambda = os.Getenv("AWS_LAMBDA_FUNCTION_NAME") != "" // set by Lambda itself
 	c.HTTPAddr = e.HTTPAddr
 	c.PublicURL = strings.TrimRight(e.PublicURL, "/")
 	c.WebOrigins = split(e.WebOrigins)
@@ -389,7 +405,13 @@ func (c Config) validate() error {
 	if len(c.OTPPepper) < 16 {
 		errs = append(errs, "auth.otp_pepper must be ≥16 bytes")
 	}
-	if c.Admin.Priv == nil || c.Admin.TOTPKey == nil {
+	switch c.Serve {
+	case ServeAll, ServeAPI, ServeAdmin:
+	default:
+		errs = append(errs, "app.serve must be all, api or admin")
+	}
+	// A process that serves only the public API can run without the admin secrets.
+	if c.Serve != ServeAPI && (c.Admin.Priv == nil || c.Admin.TOTPKey == nil) {
 		errs = append(errs, "admin.jwt_ed25519_seed and admin.totp_key are required (run: go run ./cmd/keygen)")
 	}
 	if !c.IsLocal() && (c.Mail.ResendKey == "" || c.Mail.From == "") {
@@ -401,7 +423,7 @@ func (c Config) validate() error {
 	if wa := []string{c.Phone.WAToken, c.Phone.WAPhoneID, c.Phone.WATemplate}; (wa[0] != "" || wa[1] != "" || wa[2] != "") && (wa[0] == "" || wa[1] == "" || wa[2] == "") {
 		errs = append(errs, "WhatsApp OTP needs all of whatsapp.token, whatsapp.phone_number_id and whatsapp.otp_template")
 	}
-	if !c.IsLocal() && len(c.Admin.AllowedCIDRs) == 0 {
+	if c.Serve != ServeAPI && !c.IsLocal() && len(c.Admin.AllowedCIDRs) == 0 {
 		errs = append(errs, "admin.allowed_cidrs is required outside local/dev")
 	}
 	if len(errs) > 0 {

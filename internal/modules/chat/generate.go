@@ -25,6 +25,8 @@ const (
 	minOutputTokens = 256              // below this a reply is not worth sending (00 §6.3)
 	maxRunDuration  = 10 * time.Minute // ceiling; each model's timeout (admin, 10–600 s) applies within it
 	contextMessages = 40
+	heartbeatEvery  = 15 * time.Second
+	settleTimeout   = 30 * time.Second // for the database work that closes a generation
 )
 
 type sendReq struct {
@@ -82,15 +84,25 @@ func (s *Service) handleSend(c *gin.Context) {
 		httpx.Fail(c, err)
 		return
 	}
-	s.rdb.Set(ctx, idemKey, pr.genID.String(), 24*time.Hour)
+	// Stored even if the client has just left: its retry must find this generation, not start another.
+	if err := s.rdb.Set(context.WithoutCancel(ctx), idemKey, pr.genID.String(), 24*time.Hour); err != nil {
+		s.log.Warn("saving the idempotency key failed: a retry would send again", "generation_id", pr.genID, "err", err)
+	}
 
-	// The generation outlives the HTTP request: a dropped connection can reattach (01 §2.3).
+	// The generation outlives the client's connection: a dropped one can reattach (01 §2.3).
 	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), runTimeout(pr.model))
 	r := s.hub.start(pr.genID, p.UserID, cancel)
 	r.emit("meta", gin.H{"generation_id": pr.genID, "message_id": pr.asstMsg, "user_message_id": pr.userMsg,
 		"conversation_id": convID, "model_id": pr.model.ID, "hold_mc": pr.holdMC, "fallback_from": nil, "lane": 0})
-	go s.execute(runCtx, cancel, r, pr)
+	settled := make(chan struct{})
+	go func() {
+		defer close(settled)
+		s.execute(runCtx, cancel, r, pr)
+	}()
 	s.stream(c, pr.genID, 0)
+	// Stay in the request until the reply is stored and charged, even if the client left. AWS Lambda
+	// freezes the process once the handler returns, and a server shutting down waits only for requests.
+	<-settled
 }
 
 // prepare validates, reserves credits and persists the turn. Nothing is charged if it fails.
@@ -235,8 +247,8 @@ func (s *Service) prepare(ctx context.Context, p principal.Principal, convID uui
 			pr.asstMsg, convID, pr.userMsg, pr.model.ID, pr.genID).Error; err != nil {
 			return err
 		}
-		if err := c.Exec(`INSERT INTO app.generations (id, workspace_id, user_id, conversation_id, message_id, kind, model_id, status, hold_id)
-			VALUES (?, ?, ?, ?, ?, 'chat', ?, 'running', ?)`, pr.genID, p.WorkspaceID, p.UserID, convID, pr.asstMsg, pr.model.ID, pr.holdID).Error; err != nil {
+		if err := c.Exec(`INSERT INTO app.generations (id, workspace_id, user_id, conversation_id, message_id, kind, model_id, status, hold_id, lease_until)
+			VALUES (?, ?, ?, ?, ?, 'chat', ?, 'running', ?, `+leaseUntil+`)`, pr.genID, p.WorkspaceID, p.UserID, convID, pr.asstMsg, pr.model.ID, pr.holdID).Error; err != nil {
 			return err
 		}
 		title := conv.Title
@@ -262,11 +274,11 @@ func autoTitle(s string) string {
 	return s
 }
 
-// execute streams from the upstream, then settles exactly once.
+// execute streams from the upstream, then settles exactly once. When it returns, everything is stored.
 func (s *Service) execute(ctx context.Context, cancel context.CancelFunc, r *run, pr prepared) {
 	defer cancel()
-	defer s.rdb.ReleaseSlot(context.Background(), pr.p.UserID.String(), pr.slotID)
 	defer s.hub.finish(pr.genID, r)
+	defer s.record(pr.genID, r)() // runs first: the last events are saved before local streams close
 	start := time.Now()
 	var text strings.Builder
 	var usage gateway.Usage
@@ -342,7 +354,8 @@ func (s *Service) execute(ctx context.Context, cancel context.CancelFunc, r *run
 	default:
 		actual = pr.model.Price.Cost(in, max(out, 0))
 	}
-	bg := context.Background()
+	bg, stop := context.WithTimeout(context.Background(), settleTimeout)
+	defer stop()
 	charged, err := s.crd.Settle(bg, pr.p.WorkspaceID, pr.holdID, actual, pr.model.DisplayName+" reply")
 	if err != nil {
 		// The hold stays active; the sweeper releases it. Never lose a settle silently.
@@ -367,6 +380,7 @@ func (s *Service) execute(ctx context.Context, cancel context.CancelFunc, r *run
 		ids.New(), pr.p.WorkspaceID, pr.p.UserID, pr.genID, pr.model.ID, usage.Provider, in, out, charged, usage.CostUSDMicros, ttft,
 		int(time.Since(start).Milliseconds()), status)
 
+	s.rdb.ReleaseSlot(bg, pr.p.UserID.String(), pr.slotID) // before done, so the client can send again at once
 	if errCode != "" {
 		r.emit("error", gin.H{"code": errCode, "retryable": errCode == string(apperr.ProviderDown) || errCode == string(apperr.Overloaded)})
 	}
@@ -404,11 +418,12 @@ func codeOf(err error) string {
 	return string(apperr.ProviderDown)
 }
 
-// stream writes a generation's events as SSE, replaying from lastID, with 15 s heartbeats.
+// stream writes a generation's events as SSE, replaying from lastID, with heartbeats. A generation that
+// does not run on this instance is followed through the database.
 func (s *Service) stream(c *gin.Context, genID uuid.UUID, lastID int) {
 	r := s.hub.get(genID)
 	if r == nil || r.userID != httpx.P(c).UserID {
-		httpx.Fail(c, apperr.New(apperr.NotFound, "generation not found or already finished"))
+		s.follow(c, genID, lastID)
 		return
 	}
 	sse, err := httpx.StartSSE(c)
@@ -426,7 +441,7 @@ func (s *Service) stream(c *gin.Context, genID uuid.UUID, lastID int) {
 		return
 	}
 	defer r.unsubscribe(live)
-	hb := time.NewTicker(15 * time.Second)
+	hb := time.NewTicker(heartbeatEvery)
 	defer hb.Stop()
 	for {
 		select {
@@ -463,11 +478,12 @@ func (s *Service) handleCancel(c *gin.Context) {
 		httpx.Fail(c, err)
 		return
 	}
-	r := s.hub.get(id)
-	if r == nil || r.userID != httpx.P(c).UserID {
-		httpx.Fail(c, apperr.New(apperr.NotFound, "not found"))
+	user := httpx.P(c).UserID
+	if r := s.hub.get(id); r != nil && r.userID == user {
+		r.cancel()
+	} else if err := s.requestCancel(c.Request.Context(), user, id); err != nil {
+		httpx.Fail(c, err)
 		return
 	}
-	r.cancel()
 	c.Status(http.StatusAccepted)
 }

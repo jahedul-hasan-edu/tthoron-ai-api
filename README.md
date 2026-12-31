@@ -1,47 +1,26 @@
-# Backend (Go API)
+# tthoron API
+
+## Prerequisites
+
+- Go 1.27+
+- PostgreSQL 14+ (local, Docker or Supabase)
 
 ## Setup
-
-Requires Go 1.27+ and PostgreSQL 14+.
-
-Start Postgres on port 5433, using one of these:
-
-```powershell
-# portable copy in this folder
-.\.tools\pgsql\bin\pg_ctl.exe -D .\.pgdata -l .tools\pg.log -o "-p 5433 -c listen_addresses=localhost" start
-# or Docker
-docker compose -f docker-compose.dev.yml up -d
-```
-
-## Configure
-
-All settings live in one variable, `APP_CONFIG` (a JSON object), in `backend-api/.env`, the backend's own env file (the web and mobile apps have theirs):
 
 ```powershell
 Copy-Item .env.example .env
 go run ./cmd/keygen
 ```
 
-- Paste the values `keygen` prints into the matching `APP_CONFIG` fields.
-- Check that `db.dsn` matches your database.
+In `.env`, paste the printed keys into `APP_CONFIG` and set `db.dsn` to your database. On Supabase, use the **Session pooler** address.
 
-With `app.env` `"local"`, sign-in codes are shown on screen, payments use a test checkout, and chats get a fake reply. Fill these fields to turn on the real services (all fields: [RUNNING.md](RUNNING.md#app_config-fields)). AI providers are not configured here: set each provider's base URL and API key in the admin console (**Catalog → Providers**); they are stored in the database, the key encrypted with `providers.keys_key`.
+For a local database in Docker, keep the default `db.dsn` and run `docker compose -f docker-compose.dev.yml up -d postgres`.
 
-| Real service | Fields |
-|---|---|
-| Email | `mail.resend_api_key`, `mail.from` |
-| SMS | `sms.smsnetbd_api_key` |
-
-Create the tables. Run it again after each pull:
+Then create the tables and the starting data:
 
 ```powershell
-go run ./cmd/migrate up
-```
-
-Create an admin for the console:
-
-```powershell
-go run ./cmd/admin create --email you@example.com --roles superadmin --name "Your Name"
+go run ./cmd/migrate create
+go run ./cmd/migrate seed
 ```
 
 ## Run
@@ -50,7 +29,25 @@ go run ./cmd/admin create --email you@example.com --roles superadmin --name "You
 go run ./cmd/api
 ```
 
-- API: `http://localhost:1000` (`/healthz` returns `{"ok":true}`)
-- Admin API: `http://localhost:9090`
+Everything runs on http://localhost:1000:
 
-Tests: `go test ./...`
+| Used by | Path | Docs |
+|---|---|---|
+| Web and others | `/v1/...` | [/docs](http://localhost:1000/docs) |
+| Mobile app | `/mobile/v1/...` | the same as `/v1` |
+| Admin console | `/admin/v1/...` | [/admin/docs](http://localhost:1000/admin/docs) |
+
+## Migrate
+
+| Command | What it does |
+|---|---|
+| `go run ./cmd/migrate up` | Applies new migrations (create, change, delete). Run after each pull. |
+| `go run ./cmd/migrate create` | Creates only the missing tables, without data |
+| `go run ./cmd/migrate seed` | Adds the starting data, keeps existing rows |
+| `go run ./cmd/migrate status` | Lists the migrations |
+
+Tables are in the `app` schema, not `public`.
+
+## More
+
+[Settings and admin console](RUNNING.md) · [Tables](docs/database-tables.md) · [AWS and moving data](deploy/aws/README.md)

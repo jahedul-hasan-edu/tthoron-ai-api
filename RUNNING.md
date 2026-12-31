@@ -11,7 +11,7 @@ gateway, streaming chat (SSE) with health guardrails, and usage summaries.
 cd backend-api
 go run ./cmd/keygen            # paste the values into APP_CONFIG in backend-api/.env (see fields below)
 go run ./cmd/migrate up        # schema + seed (plans, models, prices, top-up packs)
-go run ./cmd/api               # API on :1000, admin API on :9090
+go run ./cmd/api               # all APIs on :1000
 ```
 
 Local Postgres used in development is a portable PostgreSQL 17 in `backend-api/.tools/pgsql`
@@ -25,6 +25,29 @@ Local Postgres used in development is a portable PostgreSQL 17 in `backend-api/.
 With a working Docker (Linux containers), `docker compose -f docker-compose.dev.yml up -d` gives
 Postgres on 5433 and Redis on 6380 instead.
 
+## Tests
+
+`go test ./...` skips the database tests unless these point at a migrated **local** Postgres:
+
+```powershell
+$env:TEST_DB_DSN = $env:ADMIN_TEST_DSN = "postgres://postgres:postgres@localhost:5433/tthoron?sslmode=disable"
+go test ./...
+```
+
+After adding a migration, run `python migrations/baseline/generate.py` (it explains its option), so that
+`migrate create` and `migrate seed` match. A test fails if they don't.
+
+## API docs (Swagger UI)
+
+With `app.env` `local` or `dev`, Swagger UI is served for both APIs:
+
+- Public API: http://localhost:1000/docs
+- Admin API: http://localhost:1000/admin/docs
+
+The contracts are `api/public.yaml` and `api/admin.yaml` (OpenAPI 3.1, written by hand). `go test ./...`
+fails when a route or an admin permission changes without them. It does not compare request and
+response fields, so update those with the handler. The Swagger UI files load from cdnjs.
+
 ## `APP_CONFIG` fields
 
 All settings live in **one** variable, `APP_CONFIG`, a JSON object in `backend-api/.env` (copy
@@ -36,12 +59,16 @@ fields are refused at startup. A plain process variable with the field's old UPP
 tag in `internal/config/config.go`) wins over `APP_CONFIG`; docker compose uses that for
 per-container overrides.
 
+On AWS the same JSON can live in a Systems Manager Parameter Store SecureString instead: leave `APP_CONFIG`
+unset and set `APP_CONFIG_SSM_PARAMETER` to the parameter's name. It is read once at startup.
+
 | Field | Required | Notes |
 |-----|----------|-------|
 | `app.env` | yes | `local` enables dev OTP codes in responses and the fake payment gateway |
-| `app.http_addr`, `admin.addr` | no | API listener (`:1000`) and admin API listener (`:9090`). Never expose the admin one publicly |
+| `app.serve` | no | Which listeners this process starts: `all` (default), `api` (public API only; the `admin.*` secrets are then optional) or `admin` (admin API only) |
+| `app.http_addr`, `admin.addr` | no | The listener (`:1000`) serves `/v1`, `/mobile/v1` (the same operations, for the mobile app) and `/admin/v1`. Set `admin.addr` (e.g. `:9090`) to give the admin API a port of its own and keep it off the public one, as Lightsail and AWS do |
 | `app.public_url`, `app.web_url`, `app.web_origins` | no | API public URL (Caddy's HTTPS domain on Lightsail), checkout return URL, CORS allowlist (array) |
-| `app.trusted_proxies` | prod, behind a proxy | Array of IPs/CIDRs of your load balancer. Only they may set `X-Forwarded-For`; empty means the TCP peer address is the client IP (rate limits, admin allowlist and IP pinning rely on it) |
+| `app.trusted_proxies` | prod, behind a proxy | Array of IPs/CIDRs of your load balancer. Only they may set `X-Forwarded-For`; empty means the TCP peer address is the client IP (rate limits, admin allowlist and IP pinning rely on it). Ignored on AWS Lambda, see below |
 | `db.dsn` | yes | Any PostgreSQL ≥ 14 URL |
 | `db.pooler_mode` | no | `none` \| `session` \| `transaction`. Empty = inferred: port 6543 → `transaction`, else `none` |
 | `db.migrator_dsn` | no | Migrations connection; defaults to `db.dsn` |
@@ -59,9 +86,35 @@ per-container overrides.
 | `sms.phone_daily_limit` | no | Max SMS + WhatsApp codes per 24 h, all users. Default 1000 |
 | `whatsapp.token`, `whatsapp.phone_number_id`, `whatsapp.otp_template`, `whatsapp.otp_lang` | no | WhatsApp codes via the Cloud API (approved authentication template). The first three, or none |
 
+## More than one instance, and AWS Lambda
+
+Any number of API instances can share one database:
+
+- **Chat.** The instance that runs a reply saves its stream to `app.generation_events` about every
+  0.5 s (kept 30 minutes). A client can reconnect to, or cancel from, any instance. If an instance dies
+  mid-reply, its generation is closed as `interrupted` within about three minutes with the text saved so far, and
+  the user is not charged.
+- **Requests end only after the reply is stored and charged**, even when the client has left.
+- **Maintenance** (`internal/app/jobs.go`: expired credit holds, lost generations, approvals, expired rows,
+  usage partitions) runs inside every long-lived API process, and is safe to run on several at once.
+  `go run ./cmd/jobs all` runs it once by hand.
+
+On AWS Lambda (detected from `AWS_LAMBDA_FUNCTION_NAME`) the process expects to sit behind the
+[Lambda Web Adapter](https://github.com/aws/aws-lambda-web-adapter), and:
+
+- `app.serve` must be `api` or `admin`: one function each, since a function serves one port. Set it with
+  the `APP_SERVE` variable, so both functions can share one `APP_CONFIG`.
+- The client IP is the address API Gateway recorded, not `X-Forwarded-For`, which callers can forge.
+- No maintenance runs in the API. `cmd/jobs` is a separate function, invoked every minute.
+- `cmd/migrate` is a function invoked with `{"command": "up"}` before a release. It refuses `down` and `reset`.
+- `db.dsn` should be the transaction pooler (port 6543) with a small `db.max_conns` (2 or 3), and
+  `db.migrator_dsn` the session pooler (port 5432).
+
+Deployment, and what a merge to `main` releases: [deploy/aws/README.md](deploy/aws/README.md).
+
 ## Admin console
 
-The operator console is its own web app, `admin-ui/`, backed by `/admin/v1` on `admin.addr`. There is
+The operator console is its own web app, `admin-ui/`, backed by `/admin/v1` on the API's port (or `admin.addr`, if set). There is
 no self-signup; create the first admin from the command line:
 
 ```powershell
@@ -128,10 +181,10 @@ when many instances would exhaust `max_connections`. Behind a pooler, `statement
 | Auth | Email/phone OTP, EdDSA JWT (15 min), rotating refresh with reuse detection. Dev delivery returns `dev_code`; SMS/email adapters, Google Sign-In, Play Integrity: later |
 | Credits | Full hold → settle → ledger with consumption order, lazy expiry, daily allowance, hold sweeper |
 | Payments | Idempotent intents, ৳5 minimum, exactly-once fulfilment, gateway fee captured. **Gateway is a local test checkout**; SSLCommerz/bKash/Nagad adapters: later |
-| Chat | SSE per 01 §6.3, reattach (`Last-Event-ID`), cancel, idempotent sends, entitlement + D-11, concurrency slots, RPM limits |
+| Chat | SSE per 01 §6.3, reattach (`Last-Event-ID`) and cancel from any instance, idempotent sends, entitlement + D-11, concurrency slots, RPM limits |
 | Safety | Keyword health/emergency guardrail; Llama Guard–class classifier: later |
 | Admin | Console in `admin-ui/`: users, wallets and credit adjustments, payments and refunds, subscriptions, catalog (models and their settings, text/image/video defaults, providers, category system prompts, prices, plans, packs, kill switches), finance (FX, infra, margin), usage, flags and settings, approvals, audit log, admins. Email OTP + TOTP sign-in stands in for OIDC SSO. Refunds reverse credits only; real gateway refund calls come with the gateway adapters |
-| Not yet | Images, video, documents, agents, Weave, moderation queue, River jobs, Redis Streams fan-out (in-process hub today), OpenAPI codegen |
+| Not yet | Images, video, documents, agents, Weave, moderation queue, River jobs, OpenAPI codegen |
 
 Code layout is simplified to one package per module (`internal/modules/<m>`) instead of the
 `domain/app/infra/transport` split in backend-api/SPEC §3; the cross-module ports follow backend-api/SPEC §4–5.

@@ -12,8 +12,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	stdlog "log"
 	"log/slog"
 	"math/rand/v2"
+	"os"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -40,6 +42,13 @@ func Open(ctx context.Context, cfg config.Config, log *slog.Logger) (*DB, error)
 	}
 	pc.MaxConns = cfg.DB.MaxConns
 	pc.MinConns = 1
+	if cfg.Lambda {
+		pc.MinConns = 0 // one request at a time per instance, and many instances: hold nothing idle
+		if cfg.DB.Pooler != config.PoolerTransaction {
+			log.Warn("on AWS Lambda use the transaction pooler (Supabase port 6543): each instance opens its own connections", "pooler_mode", cfg.DB.Pooler)
+		}
+	}
+	pc.PingTimeout = 3 * time.Second // an idle connection is pinged before use; a dead one must not stall the request
 	pc.MaxConnLifetime = 45 * time.Minute
 	pc.MaxConnLifetimeJitter = 5 * time.Minute
 	pc.MaxConnIdleTime = 5 * time.Minute
@@ -70,7 +79,9 @@ func Open(ctx context.Context, cfg config.Config, log *slog.Logger) (*DB, error)
 	g, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{
 		SkipDefaultTransaction: true,
 		PrepareStmt:            false, // pgx's statement cache already prepares per connection (BE-STD-14)
-		Logger:                 logger.Default.LogMode(logger.Warn),
+		// Slow and failed statements are logged without their values: those hold prompts and replies (00 §8).
+		Logger: logger.New(stdlog.New(os.Stdout, "", stdlog.LstdFlags), logger.Config{
+			SlowThreshold: 200 * time.Millisecond, LogLevel: logger.Warn, ParameterizedQueries: true}),
 		TranslateError:         true,
 		NowFunc:                func() time.Time { return time.Now().UTC() },
 	})
@@ -137,7 +148,7 @@ func NotFound(err error) error {
 }
 
 // EnsurePartitions creates monthly usage_events partitions 3 months ahead (01 §5.4).
-// It is idempotent and safe to run at every boot; a real deployment also runs it as a periodic job.
+// It is idempotent: it runs at boot and as a periodic job (internal/app/jobs.go).
 func (d *DB) EnsurePartitions(ctx context.Context) error {
 	now := time.Now().UTC()
 	start := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)

@@ -3,6 +3,7 @@
 package httpx
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,14 +27,46 @@ type Verifier interface {
 
 // NewEngine builds a Gin engine. X-Forwarded-For is honoured only from trustedProxies
 // (IPs or CIDRs); with none, ClientIP is the TCP peer address, so clients can't spoof it.
-func NewEngine(log *slog.Logger, origins, trustedProxies []string) *gin.Engine {
+// On AWS Lambda (behind the Lambda Web Adapter) both are ignored: ClientIP is the caller address
+// that API Gateway recorded.
+func NewEngine(log *slog.Logger, origins, trustedProxies []string, lambda bool) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
+	if lambda {
+		trustedProxies = []string{"127.0.0.1", "::1"} // the adapter, in the same sandbox
+		r.RemoteIPHeaders = []string{lambdaIPHeader}
+		r.Use(lambdaClientIP())
+	}
 	if err := r.SetTrustedProxies(trustedProxies); err != nil {
 		panic("httpx: bad trusted proxies: " + err.Error()) // validated in config.Load
 	}
 	r.Use(gin.Recovery(), requestID(), accessLog(log), cors(origins))
 	return r
+}
+
+const lambdaIPHeader = "X-Lambda-Source-Ip"
+
+// lambdaClientIP copies the caller's address from the request context into lambdaIPHeader. The Lambda Web
+// Adapter overwrites X-Amzn-Request-Context on every request, so a client can't forge it, unlike
+// X-Forwarded-For. Without a usable address ClientIP is the adapter's loopback address, which the admin
+// allowlist refuses.
+func lambdaClientIP() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var rc struct {
+			Identity struct { // REST API
+				SourceIP string `json:"sourceIp"`
+			} `json:"identity"`
+			HTTP struct { // HTTP API, function URL
+				SourceIP string `json:"sourceIp"`
+			} `json:"http"`
+		}
+		_ = json.Unmarshal([]byte(c.GetHeader("X-Amzn-Request-Context")), &rc)
+		c.Request.Header.Del(lambdaIPHeader)
+		if ip := cmp.Or(rc.Identity.SourceIP, rc.HTTP.SourceIP); ip != "" {
+			c.Request.Header.Set(lambdaIPHeader, ip)
+		}
+		c.Next()
+	}
 }
 
 func requestID() gin.HandlerFunc {

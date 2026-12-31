@@ -17,6 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	"tthoron/backend/api"
 	"tthoron/backend/internal/config"
 	"tthoron/backend/internal/modules/auth"
 	"tthoron/backend/internal/modules/catalog"
@@ -44,8 +45,10 @@ type Service struct {
 }
 
 func New(cfg config.Config, d *db.DB, r redisx.Store, au *auth.Service, cat *catalog.Service, crd *credit.Service, sub *subscription.Service, log *slog.Logger) *Service {
-	s := &Service{cfg: cfg, db: d, rdb: r, auth: au, cat: cat, crd: crd, sub: sub, log: log,
-		pub: cfg.Admin.Priv.Public().(ed25519.PublicKey)}
+	s := &Service{cfg: cfg, db: d, rdb: r, auth: au, cat: cat, crd: crd, sub: sub, log: log}
+	if cfg.Admin.Priv != nil { // may be unset when only the public API is served
+		s.pub = cfg.Admin.Priv.Public().(ed25519.PublicKey)
+	}
 	s.keys, _ = secretbox.New(cfg.Providers.KeysKey) // length validated by config
 	s.actions = s.registry()
 	return s
@@ -177,14 +180,17 @@ func (s *Service) ipAllowed() gin.HandlerFunc {
 	}
 }
 
-// Engine builds the admin HTTP handler (served on ADMIN_ADDR).
+// Engine builds the admin HTTP handler: /admin/... on the API's port, or a listener of its own (ADMIN_ADDR).
 func (s *Service) Engine() *gin.Engine {
-	e := httpx.NewEngine(s.log, s.cfg.Admin.ConsoleOrigins, s.cfg.TrustedProxies)
+	e := httpx.NewEngine(s.log, s.cfg.Admin.ConsoleOrigins, s.cfg.TrustedProxies, s.cfg.Lambda)
 	e.GET("/healthz", func(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) })
 	root := e.Group("/admin/v1", inFlight(maxInFlight), s.ipAllowed())
 	s.registerAuth(root)
 	r := router{g: root.Group("", s.middleware()), s: s}
 	s.routes(r)
+	if s.cfg.IsLocal() {
+		api.Docs(e.Group("/admin"), api.Admin)
+	}
 	return e
 }
 

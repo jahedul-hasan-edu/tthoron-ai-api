@@ -1,0 +1,1784 @@
+openapi: 3.1.0
+info:
+  title: Tthoron Admin API
+  version: "1"
+  description: |
+    The operator console API. It shares the port of the public API, unless `admin.addr` gives it its own.
+
+    **Units.** `*_mc` is millicredits (1,000 = 1 credit). `*_poisha` is Bangladeshi poisha (100 = ৳1).
+
+    **Signing in here.** `POST /admin/v1/auth/otp/send`, then `/auth/otp/verify`, then `/auth/totp/verify`
+    with the authenticator code. Paste `access_token` into **Authorize**. Sessions end after 30 minutes
+    idle or 8 hours, and are pinned to the IP address that signed in.
+
+    **Permissions.** `x-permission` on each operation is what the signed-in admin's role must grant.
+
+    **Changes** take `{"reason": "...", "data": {...}}`. They either run at once (200) or wait for a second
+    admin (202). A change that waits is mostly checked when it runs, after approval.
+
+    **Tables** (operations that accept `sort`) share one set of query parameters and page shape. Each
+    lists its columns: all can be sorted and filtered unless it says otherwise.
+
+    **Limits.** 300 reads and 60 writes per admin per minute, 100 requests in flight, 1 MB bodies, unknown
+    top-level fields rejected. Errors are `application/problem+json`.
+servers:
+  - { url: /, description: This server }
+tags:
+  - { name: Health }
+  - { name: Sign-in }
+  - { name: Overview and usage }
+  - { name: Users }
+  - { name: Wallets }
+  - { name: Payments and subscriptions }
+  - { name: Catalog }
+  - { name: Finance }
+  - { name: Flags and settings }
+  - { name: Approvals }
+  - { name: Audit }
+  - { name: Admins }
+security:
+  - bearerAuth: []
+
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      operationId: getHealth
+      summary: Process is up
+      security: []
+      responses:
+        "200":
+          description: Up
+          content: { application/json: { schema: { type: object, required: [ok], properties: { ok: { type: boolean } } } } }
+
+  /admin/v1/auth/otp/send:
+    post:
+      tags: [Sign-in]
+      operationId: sendAdminOtp
+      summary: "1. Email a sign-in code"
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [email], additionalProperties: false, properties: { email: { type: string, format: email } } }
+      responses:
+        "200":
+          description: The same shape whether or not the admin exists
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [challenge_id, expires_in]
+                properties:
+                  challenge_id: { type: string }
+                  expires_in: { type: integer }
+                  dev_code: { type: string, description: Local and dev only. }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/auth/otp/verify:
+    post:
+      tags: [Sign-in]
+      operationId: verifyAdminOtp
+      summary: "2. Check the email code"
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge_id, code]
+              additionalProperties: false
+              properties: { challenge_id: { type: string }, code: { type: string } }
+      responses:
+        "200":
+          description: Continue with the authenticator. `secret` and `otpauth_uri` appear until it is enrolled.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [mfa_token, enrolled, expires_in]
+                properties:
+                  mfa_token: { type: string }
+                  enrolled: { type: boolean }
+                  expires_in: { type: integer }
+                  secret: { type: string }
+                  otpauth_uri: { type: string }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/auth/totp/verify:
+    post:
+      tags: [Sign-in]
+      operationId: verifyAdminTotp
+      summary: "3. Check the authenticator code and open a session"
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mfa_token, code]
+              additionalProperties: false
+              properties: { mfa_token: { type: string }, code: { type: string } }
+      responses:
+        "200":
+          description: Signed in
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token, expires_at, idle_timeout_s]
+                properties:
+                  access_token: { type: string }
+                  expires_at: { type: string, format: date-time }
+                  idle_timeout_s: { type: integer }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/auth/logout:
+    post:
+      tags: [Sign-in]
+      operationId: adminLogout
+      summary: End this session
+      x-permission: self
+      responses:
+        "200": { description: Signed out, content: { application/json: { schema: { type: object, properties: { ok: { type: boolean } } } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/me:
+    get:
+      tags: [Sign-in]
+      operationId: getAdminMe
+      summary: Who is signed in
+      x-permission: self
+      responses:
+        "200":
+          description: The admin
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string, format: uuid }
+                  email: { type: string }
+                  roles: { type: array, items: { $ref: "#/components/schemas/Role" } }
+                  permissions: { type: [array, "null"], items: { type: string } }
+                  env: { type: string }
+                  idle_timeout_s: { type: integer }
+        default: { $ref: "#/components/responses/Error" }
+
+  /admin/v1/overview:
+    get:
+      tags: [Overview and usage]
+      operationId: getOverview
+      summary: Headline numbers and a 14-day trend
+      x-permission: overview:read
+      responses:
+        "200":
+          description: Overview
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  users: { type: integer }
+                  new_users_7d: { type: integer }
+                  active_users_7d: { type: integer }
+                  revenue_30d_poisha: { type: integer }
+                  fees_30d_poisha: { type: integer }
+                  payments_30d: { type: integer }
+                  credits_issued_30d_mc: { type: integer }
+                  credits_consumed_30d_mc: { type: integer }
+                  generations_24h: { type: integer }
+                  failed_24h: { type: integer }
+                  pending_approvals: { type: integer }
+                  failed_approvals: { type: integer }
+                  plans:
+                    type: array
+                    items: { type: object, properties: { plan_id: { type: string }, count: { type: integer } } }
+                  trend:
+                    type: array
+                    items: { type: object, properties: { day: { type: string, format: date }, generations: { type: integer }, credits_mc: { type: integer } } }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/generations:
+    get:
+      tags: [Overview and usage]
+      operationId: listGenerations
+      summary: Generations
+      description: "Columns: `id` (filter only), `user_id`, `kind`, `model_id`, `status`, `error_code`, `started_at`, `finished_at`, `ttft_ms`, `duration_ms`, `in_tokens`, `out_tokens`, `credits_mc`."
+      x-permission: usage:read
+      parameters:
+        - { name: user_id, in: query, schema: { type: string, format: uuid } }
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/usage:
+    get:
+      tags: [Overview and usage]
+      operationId: getUsageReport
+      summary: Usage by day, model and mode
+      x-permission: usage:read
+      parameters: [{ $ref: "#/components/parameters/Range" }]
+      responses:
+        "200":
+          description: Report
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  range_days: { type: integer }
+                  by_day: { type: array, items: { $ref: "#/components/schemas/UsageRow" } }
+                  by_model: { type: array, items: { $ref: "#/components/schemas/UsageRow" } }
+                  by_mode: { type: array, items: { $ref: "#/components/schemas/UsageRow" } }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/usage/models:
+    get:
+      tags: [Overview and usage]
+      operationId: listModelUsage
+      summary: Usage per model
+      description: "Columns: `key`, `generations`, `in_tokens`, `out_tokens`, `credits_mc`, `provider_cost_usd_micros`, `failed`, `avg_ttft_ms`."
+      x-permission: usage:read
+      parameters:
+        - { $ref: "#/components/parameters/Range" }
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /admin/v1/users:
+    get:
+      tags: [Users]
+      operationId: listUsers
+      summary: Users (contacts masked)
+      description: |
+        Columns: `id` (filter only), `display_name` (sort only), `status`, `risk_tier`, `plan_id`, `balance_mc`, `devices`,
+        `active_devices`, `primary_platform`, `created_at`, `suspended_until`.
+        `q` is an exact match on user id, workspace id, email or phone. Deleted users show only with a `status` filter.
+      x-permission: users:read
+      parameters:
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Users]
+      operationId: createUser
+      summary: Create a user
+      description: "`data` needs an email or a phone number. Result: `user_id`, `workspace_id`."
+      x-permission: users:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data: { $ref: "#/components/schemas/UserWrite" }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/users/{id}:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Users]
+      operationId: getUser
+      summary: One user with sessions, wallet and subscriptions
+      x-permission: users:read
+      responses:
+        "200":
+          description: Detail. `wallet` and `subscriptions` are absent if the user has no workspace.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { type: object }
+                  sessions: { type: array, items: { type: object } }
+                  stats:
+                    type: object
+                    properties: { conversations: { type: integer }, generations_30d: { type: integer }, credits_30d_mc: { type: integer }, failed_30d: { type: integer } }
+                  wallet: { type: object }
+                  subscriptions: { type: array, items: { type: object } }
+        default: { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [Users]
+      operationId: updateUser
+      summary: Edit a user
+      description: "Absent fields are left as they are. Result may carry `sessions_revoked`."
+      x-permission: users:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data:
+                  allOf:
+                    - { $ref: "#/components/schemas/UserWrite" }
+                    - { type: object, properties: { device_id: { type: [string, "null"], format: uuid, description: Primary device. Null clears it. } } }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Users]
+      operationId: deleteUser
+      summary: Delete a user (soft delete; contacts and devices removed)
+      x-permission: users:write
+      requestBody: { $ref: "#/components/requestBodies/Reason" }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/users/{id}/sessions:
+    get:
+      tags: [Users]
+      operationId: listUserSessions
+      summary: A user's sign-in sessions
+      description: "Columns: `user_agent`, `ip`, `state`, `created_at`, `expires_at`, `revoked_at`."
+      x-permission: users:read
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/users/{id}/reveal:
+    post:
+      tags: [Users]
+      operationId: revealUserContact
+      summary: Show unmasked contacts (audited)
+      x-permission: users:read
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody: { $ref: "#/components/requestBodies/Reason" }
+      responses:
+        "200":
+          description: Contacts
+          content: { application/json: { schema: { type: object, properties: { email: { type: string }, phone: { type: string } } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/users/{id}/suspend:
+    post:
+      tags: [Users]
+      operationId: suspendUser
+      summary: Suspend and sign out
+      x-permission: users:suspend
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data: { type: object, properties: { until: { type: string, format: date-time } } }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/users/{id}/restore:
+    post:
+      tags: [Users]
+      operationId: restoreUser
+      summary: Lift a suspension or restriction
+      x-permission: users:suspend
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody: { $ref: "#/components/requestBodies/Reason" }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/users/{id}/sessions/revoke:
+    post:
+      tags: [Users]
+      operationId: revokeUserSessions
+      summary: Sign the user out everywhere
+      x-permission: users:sessions_revoke
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody: { $ref: "#/components/requestBodies/Reason" }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/users/{id}/risk-tier:
+    post:
+      tags: [Users]
+      operationId: setUserRiskTier
+      summary: Set the risk tier
+      x-permission: entitlements:write
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data: { type: object, required: [tier], properties: { tier: { $ref: "#/components/schemas/RiskTier" } } }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/users/{id}/devices:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Users]
+      operationId: listUserDevices
+      summary: A user's devices
+      description: "Columns: `platform`, `device_id`, `is_active`, `primary`, `user_ip`, `token` (filter only), `created_at`, `updated_at`."
+      x-permission: users:read
+      parameters:
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Users]
+      operationId: createDevice
+      summary: Add a device
+      description: "`platform` and `device_id` are required. Result: `device_id`."
+      x-permission: users:write
+      requestBody: { $ref: "#/components/requestBodies/Device" }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/devices/{id}:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    patch:
+      tags: [Users]
+      operationId: updateDevice
+      summary: Edit a device
+      x-permission: users:write
+      requestBody: { $ref: "#/components/requestBodies/Device" }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Users]
+      operationId: deleteDevice
+      summary: Delete a device
+      x-permission: users:write
+      requestBody: { $ref: "#/components/requestBodies/Reason" }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /admin/v1/workspaces/{id}/ledger:
+    get:
+      tags: [Wallets]
+      operationId: listWorkspaceLedger
+      summary: A wallet's ledger
+      description: "Columns: `kind`, `amount_mc`, `balance_after_mc`, `label`, `ref_type`, `actor_email`, `created_at`."
+      x-permission: users:read
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/workspaces/{id}/grants:
+    get:
+      tags: [Wallets]
+      operationId: listWorkspaceGrants
+      summary: A wallet's credit grants
+      description: "Columns: `source`, `amount_mc`, `remaining_mc`, `expires_at`, `ref_id`, `created_at`."
+      x-permission: users:read
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/workspaces/{id}/credits:
+    post:
+      tags: [Wallets]
+      operationId: adjustCredits
+      summary: Add or remove credits
+      description: "Waits for approval above the per-change or daily threshold. Result: `balance_mc`."
+      x-permission: credits:adjust
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data:
+                  type: object
+                  required: [amount_mc]
+                  properties:
+                    amount_mc: { type: integer, format: int64, description: Negative removes. Not zero. }
+                    label: { type: string }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        "202": { $ref: "#/components/responses/Pending" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /admin/v1/payments:
+    get:
+      tags: [Payments and subscriptions]
+      operationId: listPayments
+      summary: Payments
+      description: "Columns: `id` (filter only), `user_id`, `purpose`, `ref_id`, `amount_poisha`, `refunded_poisha`, `credits_mc`, `gateway`, `gateway_ref`, `gateway_fee_poisha`, `status`, `created_at`, `updated_at`."
+      x-permission: payments:read
+      parameters:
+        - { name: user_id, in: query, schema: { type: string, format: uuid } }
+        - { name: workspace_id, in: query, schema: { type: string, format: uuid } }
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/payments/{id}:
+    get:
+      tags: [Payments and subscriptions]
+      operationId: getPayment
+      summary: One payment and its gateway events
+      x-permission: payments:read
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: Detail
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  intent: { type: object }
+                  events: { type: array, items: { type: object } }
+                  refund_threshold_poisha: { type: integer }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/payments/{id}/refund:
+    post:
+      tags: [Payments and subscriptions]
+      operationId: refundPayment
+      summary: Refund (reverses credits)
+      description: "Waits for approval above the refund threshold. Result: `refunded_poisha`, `status`, `reversed_mc`."
+      x-permission: refunds:create
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data: { type: object, properties: { amount_poisha: { type: integer, format: int64, description: Omit to refund all that is left. } } }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        "202": { $ref: "#/components/responses/Pending" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/subscriptions:
+    get:
+      tags: [Payments and subscriptions]
+      operationId: listSubscriptions
+      summary: Subscriptions
+      description: "Columns: `id` (filter only), `user_id`, `workspace_id`, `plan_id`, `status`, `current_period_start`, `current_period_end`, `cancel_at_period_end`, `gateway`, `created_at`."
+      x-permission: payments:read
+      parameters:
+        - { name: user_id, in: query, schema: { type: string, format: uuid } }
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/users/{id}/subscriptions:
+    post:
+      tags: [Payments and subscriptions]
+      operationId: createSubscription
+      summary: Give a user a subscription
+      description: "`plan_id` is required and may not be `bronze`. Result: `subscription_id`, `workspace_id`."
+      x-permission: subscriptions:write
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data:
+                  type: object
+                  required: [plan_id]
+                  properties:
+                    plan_id: { type: string }
+                    current_period_end: { type: string, format: date-time, description: Default is 30 days from now. }
+                    cancel_at_period_end: { type: boolean }
+                    grant_credits: { type: boolean, description: Also grant the plan's monthly credits. }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/subscriptions/{id}:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    patch:
+      tags: [Payments and subscriptions]
+      operationId: updateSubscription
+      summary: Edit a subscription
+      x-permission: subscriptions:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data:
+                  type: object
+                  minProperties: 1
+                  properties:
+                    plan_id: { type: string }
+                    status: { type: string, enum: [active, past_due, cancelled, expired] }
+                    current_period_end: { type: string, format: date-time }
+                    cancel_at_period_end: { type: boolean }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Payments and subscriptions]
+      operationId: deleteSubscription
+      summary: Delete a subscription (granted credits stay)
+      x-permission: subscriptions:write
+      requestBody: { $ref: "#/components/requestBodies/Reason" }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/subscriptions/{id}/cancel:
+    post:
+      tags: [Payments and subscriptions]
+      operationId: cancelUserSubscription
+      summary: Cancel now or at the period end
+      x-permission: subscriptions:write
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data: { type: object, properties: { immediate: { type: boolean, default: false } } }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/subscriptions/{id}/extend:
+    post:
+      tags: [Payments and subscriptions]
+      operationId: extendSubscription
+      summary: Extend the period
+      x-permission: subscriptions:write
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data: { type: object, required: [days], properties: { days: { type: integer, minimum: 1, maximum: 90 } } }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /admin/v1/catalog/models:
+    get:
+      tags: [Catalog]
+      operationId: listCatalogModels
+      summary: Models with settings and current price
+      description: "Columns: `id`, `display_name`, `provider_id`, `provider_model_id`, `provider_status`, `tier`, `cost_type`, `status`, `sort`, `context_window`, `max_output`, `modes` (filter only), `in_mc_per_1k`, `out_mc_per_1k`, `image_mc`, `price_effective_from`, `pending_price`."
+      x-permission: catalog:read
+      parameters:
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Catalog]
+      operationId: createModel
+      summary: Add a model (starts disabled)
+      x-permission: catalog:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data:
+                  allOf:
+                    - { $ref: "#/components/schemas/ModelSettings" }
+                    - type: object
+                      required: [model_id, provider_id, provider_model_id, display_name, tier, context_window, max_output]
+                      properties:
+                        model_id: { $ref: "#/components/schemas/Slug" }
+                        provider_id: { type: string }
+                        display_name: { type: string }
+                        description: { type: string }
+                        tier: { $ref: "#/components/schemas/Tier" }
+                        context_window: { type: integer, minimum: 1000 }
+                        max_output: { type: integer, minimum: 256, description: At most the context window. }
+                        sort: { type: integer }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/catalog/models/{id}:
+    patch:
+      tags: [Catalog]
+      operationId: updateModel
+      summary: Edit a model
+      x-permission: catalog:write
+      parameters: [{ $ref: "#/components/parameters/Slug" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data:
+                  allOf:
+                    - { $ref: "#/components/schemas/ModelSettings" }
+                    - type: object
+                      properties:
+                        display_name: { type: string }
+                        description: { type: string }
+                        tier: { $ref: "#/components/schemas/Tier" }
+                        sort: { type: integer }
+                        context_window: { type: integer, minimum: 1000 }
+                        max_output: { type: integer, minimum: 256 }
+                        fallback_model_ids: { type: array, items: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/catalog/models/{id}/status:
+    post:
+      tags: [Catalog]
+      operationId: setModelStatus
+      summary: Model kill switch
+      x-permission: killswitch:write
+      parameters: [{ $ref: "#/components/parameters/Slug" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data: { type: object, required: [status], properties: { status: { type: string, enum: [active, degraded, disabled] } } }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/catalog/models/{id}/prices:
+    parameters: [{ $ref: "#/components/parameters/Slug" }]
+    get:
+      tags: [Catalog]
+      operationId: listModelPrices
+      summary: Price history
+      x-permission: catalog:read
+      responses:
+        "200":
+          description: Newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string, format: uuid }
+                        effective_from: { type: string, format: date-time }
+                        in_mc_per_1k: { type: integer }
+                        cached_in_mc_per_1k: { type: integer }
+                        out_mc_per_1k: { type: integer }
+                        image_mc: { type: integer }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Catalog]
+      operationId: publishPrice
+      summary: Publish a price (needs approval)
+      x-permission: pricing:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data:
+                  type: object
+                  required: [out_mc_per_1k]
+                  properties:
+                    in_mc_per_1k: { type: integer, minimum: 0 }
+                    cached_in_mc_per_1k: { type: integer }
+                    out_mc_per_1k: { type: integer, minimum: 1 }
+                    image_mc: { type: integer, minimum: 0 }
+      responses:
+        "202": { $ref: "#/components/responses/Pending" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/catalog/providers:
+    get:
+      tags: [Catalog]
+      operationId: listProviders
+      summary: Providers (keys are never returned)
+      description: "Columns: `id`, `name`, `status`, `models`, `base_url`, `key_stored`."
+      x-permission: catalog:read
+      parameters:
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/catalog/providers/{id}:
+    parameters: [{ $ref: "#/components/parameters/Slug" }]
+    put:
+      tags: [Catalog]
+      operationId: saveProvider
+      summary: Create or edit a provider
+      x-permission: catalog:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data:
+                  type: object
+                  required: [name, base_url]
+                  properties:
+                    create: { type: boolean }
+                    name: { type: string }
+                    base_url: { type: string, format: uri }
+                    api_key: { type: string, minLength: 8, maxLength: 4096, writeOnly: true }
+                    clear_api_key: { type: boolean }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Catalog]
+      operationId: deleteProvider
+      summary: Delete a provider that has no models
+      x-permission: catalog:write
+      requestBody: { $ref: "#/components/requestBodies/Reason" }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/catalog/providers/{id}/status:
+    post:
+      tags: [Catalog]
+      operationId: setProviderStatus
+      summary: Provider kill switch
+      x-permission: killswitch:write
+      parameters: [{ $ref: "#/components/parameters/Slug" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data: { type: object, required: [status], properties: { status: { type: string, enum: [active, disabled] } } }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/catalog/plans:
+    get:
+      tags: [Catalog]
+      operationId: listCatalogPlans
+      summary: Plans
+      description: "Columns: `id`, `name`, `rank`, `price_poisha`, `period`, `monthly_credits_mc`, `active`, `version`, `subscribers`, `pending_edit`."
+      x-permission: catalog:read
+      parameters:
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Catalog]
+      operationId: createPlan
+      summary: Add a paid plan (needs approval)
+      x-permission: catalog:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data:
+                  type: object
+                  required: [plan_id, name, rank, price_poisha, entitlements]
+                  properties:
+                    plan_id: { type: string, pattern: "^[a-z][a-z0-9_-]{1,31}$" }
+                    name: { type: string }
+                    rank: { type: integer, minimum: 1 }
+                    price_poisha: { type: integer, minimum: 1 }
+                    monthly_credits_mc: { type: integer, minimum: 0 }
+                    entitlements: { type: object }
+                    active: { type: boolean }
+      responses:
+        "202": { $ref: "#/components/responses/Pending" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/catalog/plans/{id}:
+    parameters: [{ $ref: "#/components/parameters/Slug" }]
+    patch:
+      tags: [Catalog]
+      operationId: updatePlan
+      summary: Edit a plan (needs approval)
+      x-permission: catalog:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data:
+                  type: object
+                  properties:
+                    name: { type: string }
+                    price_poisha: { type: integer, minimum: 0 }
+                    monthly_credits_mc: { type: integer, minimum: 0 }
+                    entitlements: { type: object }
+                    active: { type: boolean }
+      responses:
+        "202": { $ref: "#/components/responses/Pending" }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Catalog]
+      operationId: deletePlan
+      summary: Delete an unused plan (needs approval)
+      x-permission: catalog:write
+      requestBody: { $ref: "#/components/requestBodies/Reason" }
+      responses:
+        "202": { $ref: "#/components/responses/Pending" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/catalog/products:
+    get:
+      tags: [Catalog]
+      operationId: listCatalogProducts
+      summary: Top-up packs
+      description: "Columns: `id`, `kind`, `price_poisha`, `credits_mc`, `validity_days`, `active`, `sold_30d`, `pending_edit`."
+      x-permission: catalog:read
+      parameters:
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/catalog/products/{id}:
+    parameters: [{ $ref: "#/components/parameters/Slug" }]
+    put:
+      tags: [Catalog]
+      operationId: saveProduct
+      summary: Create or edit a pack (needs approval)
+      x-permission: catalog:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data:
+                  type: object
+                  required: [price_poisha, credits_mc, validity_days]
+                  properties:
+                    create: { type: boolean }
+                    price_poisha: { type: integer, minimum: 500 }
+                    credits_mc: { type: integer, minimum: 1 }
+                    validity_days: { type: integer, minimum: 1 }
+                    active: { type: boolean, description: Omitting it turns the pack off. }
+      responses:
+        "202": { $ref: "#/components/responses/Pending" }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Catalog]
+      operationId: deleteProduct
+      summary: Delete an unsold pack (needs approval)
+      x-permission: catalog:write
+      requestBody: { $ref: "#/components/requestBodies/Reason" }
+      responses:
+        "202": { $ref: "#/components/responses/Pending" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/catalog/defaults:
+    get:
+      tags: [Catalog]
+      operationId: listModalityDefaults
+      summary: Default model per modality
+      x-permission: catalog:read
+      responses:
+        "200":
+          description: Defaults
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { type: object, properties: { modality: { type: string }, model_id: { type: string } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/catalog/defaults/{modality}:
+    put:
+      tags: [Catalog]
+      operationId: setModalityDefault
+      summary: Set or clear a default model
+      x-permission: catalog:write
+      parameters:
+        - { name: modality, in: path, required: true, schema: { $ref: "#/components/schemas/Modality" } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data: { type: object, properties: { model_id: { type: string, description: An empty string clears it. } } }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/catalog/prompts:
+    get:
+      tags: [Catalog]
+      operationId: listPrompts
+      summary: System prompt categories
+      description: "Columns: `id`, `name`, `system_prompt` (filter only), `active`, `sort`, `conversations`."
+      x-permission: catalog:read
+      parameters:
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/catalog/prompts/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, pattern: "^[a-z0-9_]{2,40}$" } }
+    put:
+      tags: [Catalog]
+      operationId: savePrompt
+      summary: Create or replace a category
+      x-permission: catalog:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data:
+                  type: object
+                  required: [name, system_prompt]
+                  properties:
+                    create: { type: boolean }
+                    name: { type: string, maxLength: 60 }
+                    system_prompt: { type: string, maxLength: 8000 }
+                    active: { type: boolean, description: Omitting it turns the category off. }
+                    sort: { type: integer }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Catalog]
+      operationId: deletePrompt
+      summary: Delete an unused category
+      x-permission: catalog:write
+      requestBody: { $ref: "#/components/requestBodies/Reason" }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /admin/v1/finance/fx:
+    get:
+      tags: [Finance]
+      operationId: listFxRates
+      summary: USD to BDT rates
+      description: "Columns: `day`, `usd_bdt`, `effective_usd_bdt`, `openrouter_fee_pct`."
+      x-permission: finance:read
+      parameters:
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+    put:
+      tags: [Finance]
+      operationId: saveFxRate
+      summary: Set a day's rate
+      x-permission: finance:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data:
+                  type: object
+                  required: [day, usd_bdt, effective_usd_bdt]
+                  properties:
+                    day: { type: string, format: date }
+                    usd_bdt: { type: number, exclusiveMinimum: 0 }
+                    effective_usd_bdt: { type: number, description: At least `usd_bdt`. }
+                    openrouter_fee_pct: { type: number, minimum: 0 }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/finance/fx/{day}:
+    delete:
+      tags: [Finance]
+      operationId: deleteFxRate
+      summary: Delete a day's rate
+      x-permission: finance:write
+      parameters:
+        - { name: day, in: path, required: true, schema: { type: string, format: date } }
+      requestBody: { $ref: "#/components/requestBodies/Reason" }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/finance/infra:
+    get:
+      tags: [Finance]
+      operationId: listInfraCosts
+      summary: Monthly infrastructure costs
+      description: "Columns: `month`, `storage_vm_bdt_poisha`."
+      x-permission: finance:read
+      parameters:
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+    put:
+      tags: [Finance]
+      operationId: saveInfraCost
+      summary: Set a month's cost
+      x-permission: finance:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data:
+                  type: object
+                  required: [month, storage_vm_bdt_poisha]
+                  properties:
+                    month: { type: string, pattern: "^\\d{4}-\\d{2}$" }
+                    storage_vm_bdt_poisha: { type: integer, minimum: 0 }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/finance/infra/{month}:
+    delete:
+      tags: [Finance]
+      operationId: deleteInfraCost
+      summary: Delete a month's cost
+      x-permission: finance:write
+      parameters:
+        - { name: month, in: path, required: true, schema: { type: string, pattern: "^\\d{4}-\\d{2}$" } }
+      requestBody: { $ref: "#/components/requestBodies/Reason" }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/finance/margin:
+    get:
+      tags: [Finance]
+      operationId: getMarginReport
+      summary: Credit value against provider cost
+      x-permission: finance:read
+      parameters: [{ $ref: "#/components/parameters/Range" }]
+      responses:
+        "200":
+          description: Report
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  range_days: { type: integer }
+                  fx_day: { type: string, description: Empty when there is no rate. }
+                  effective_usd_bdt: { type: number }
+                  openrouter_fee_pct: { type: number }
+                  by_model: { type: array, items: { type: object } }
+                  totals:
+                    type: object
+                    properties:
+                      credit_value_poisha: { type: integer }
+                      provider_cost_poisha: { type: integer }
+                      gross_payments_poisha: { type: integer }
+                      gateway_fees_poisha: { type: integer }
+                      infra_poisha: { type: integer }
+                      net_poisha: { type: integer }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/finance/margin/models:
+    get:
+      tags: [Finance]
+      operationId: listModelMargins
+      summary: Margin per model
+      description: "Columns: `model_id`, `provider`, `generations`, `credits_mc`, `provider_cost_usd_micros`, `credit_value_poisha`, `provider_cost_poisha`, `margin_poisha`, `margin_pct`."
+      x-permission: finance:read
+      parameters:
+        - { $ref: "#/components/parameters/Range" }
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /admin/v1/flags:
+    get:
+      tags: [Flags and settings]
+      operationId: listFlags
+      summary: Feature flags
+      description: "Columns: `key`, `enabled`, `updated_at`."
+      x-permission: overview:read
+      parameters:
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/flags/{key}:
+    put:
+      tags: [Flags and settings]
+      operationId: saveFlag
+      summary: Set a flag's rules
+      x-permission: flags:write
+      parameters: [{ $ref: "#/components/parameters/Key" }]
+      requestBody: { $ref: "#/components/requestBodies/Value" }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/settings:
+    get:
+      tags: [Flags and settings]
+      operationId: listSettings
+      summary: App settings
+      x-permission: overview:read
+      responses:
+        "200":
+          description: All settings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        key: { type: string }
+                        value: {}
+                        updated_at: { type: string, format: date-time }
+                        updated_by: { type: [string, "null"] }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/settings/{key}:
+    put:
+      tags: [Flags and settings]
+      operationId: saveSetting
+      summary: Set a setting
+      x-permission: flags:write
+      parameters: [{ $ref: "#/components/parameters/Key" }]
+      requestBody: { $ref: "#/components/requestBodies/Value" }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /admin/v1/approvals:
+    get:
+      tags: [Approvals]
+      operationId: listApprovals
+      summary: Approval requests
+      description: "Columns: `action`, `status`, `reason`, `requester_email`, `requested_by`, `requested_at`, `decider_email`, `decided_at`, `executed_at`, `expires_at`, `error`."
+      x-permission: approvals:read
+      parameters:
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/approvals/{id}/approve:
+    post:
+      tags: [Approvals]
+      operationId: approveRequest
+      summary: Approve and run
+      description: Not your own request. Also needs the permission of the action itself.
+      x-permission: approvals:decide
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody: { $ref: "#/components/requestBodies/Note" }
+      responses:
+        "200": { $ref: "#/components/responses/Decided" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/approvals/{id}/reject:
+    post:
+      tags: [Approvals]
+      operationId: rejectRequest
+      summary: Reject
+      x-permission: approvals:decide
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody: { $ref: "#/components/requestBodies/Note" }
+      responses:
+        "200": { $ref: "#/components/responses/Decided" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/approvals/{id}/retry:
+    post:
+      tags: [Approvals]
+      operationId: retryRequest
+      summary: Run a failed request again
+      x-permission: approvals:decide
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { $ref: "#/components/responses/Decided" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /admin/v1/audit:
+    get:
+      tags: [Audit]
+      operationId: searchAudit
+      summary: Audit log
+      description: |
+        `from` and `to` are required and at most 31 days apart. The `support` role sees only its own entries.
+        Columns: `created_at`, `actor_type`, `actor_email`, `action`, `target_type`, `target_id`, `ip`.
+      x-permission: audit:read
+      parameters:
+        - { name: from, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: to, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: actor_id, in: query, schema: { type: string, format: uuid } }
+        - { name: action, in: query, schema: { type: string }, description: Prefix. }
+        - { name: include_reads, in: query, schema: { type: string, enum: ["1"] } }
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /admin/v1/admins:
+    get:
+      tags: [Admins]
+      operationId: listAdmins
+      summary: Admins
+      description: "Columns: `email`, `display_name`, `roles` (filter only), `status`, `totp_enrolled`, `last_login_at`, `created_at`, `active_sessions`."
+      x-permission: admins:manage
+      parameters:
+        - { $ref: "#/components/parameters/Sort" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Filters" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { $ref: "#/components/responses/Page" }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Admins]
+      operationId: createAdmin
+      summary: Add an admin (needs approval)
+      x-permission: admins:manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data:
+                  type: object
+                  required: [email, roles]
+                  properties:
+                    email: { type: string, format: email }
+                    display_name: { type: string }
+                    roles: { $ref: "#/components/schemas/Roles" }
+      responses:
+        "202": { $ref: "#/components/responses/Pending" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/admins/{id}/roles:
+    post:
+      tags: [Admins]
+      operationId: setAdminRoles
+      summary: Change roles (needs approval)
+      x-permission: admins:manage
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, data]
+              additionalProperties: false
+              properties:
+                reason: { $ref: "#/components/schemas/Reason" }
+                data: { type: object, required: [roles], properties: { roles: { $ref: "#/components/schemas/Roles" } } }
+      responses:
+        "202": { $ref: "#/components/responses/Pending" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/admins/{id}/disable:
+    post:
+      tags: [Admins]
+      operationId: disableAdmin
+      summary: Disable and sign out
+      x-permission: admins:manage
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody: { $ref: "#/components/requestBodies/Reason" }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/admins/{id}/enable:
+    post:
+      tags: [Admins]
+      operationId: enableAdmin
+      summary: Enable
+      x-permission: admins:manage
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody: { $ref: "#/components/requestBodies/Reason" }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/admins/{id}/reset-totp:
+    post:
+      tags: [Admins]
+      operationId: resetAdminTotp
+      summary: Reset the authenticator and sign out
+      x-permission: admins:manage
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody: { $ref: "#/components/requestBodies/Reason" }
+      responses:
+        "200": { $ref: "#/components/responses/Executed" }
+        default: { $ref: "#/components/responses/Error" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "`access_token` from `/admin/v1/auth/totp/verify`. An app user's token does not work here."
+
+  parameters:
+    Id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    Slug: { name: id, in: path, required: true, schema: { type: string } }
+    Key: { name: key, in: path, required: true, schema: { type: string } }
+    Range: { name: range, in: query, schema: { type: string, enum: [7d, 30d, 90d], default: 30d } }
+    Sort: { name: sort, in: query, schema: { type: string }, description: A column listed for this operation. Anything else uses the default. }
+    Order: { name: order, in: query, schema: { type: string, enum: [asc, desc] } }
+    Q: { name: q, in: query, schema: { type: string, maxLength: 200 }, description: Search. }
+    Filters:
+      name: filters
+      in: query
+      schema: { type: string }
+      description: |
+        JSON list of up to 20 `{"field", "op", "value"}`. `op`: eq, ne, contains, starts, ends, in, nin,
+        gt, gte, lt, lte, between, null, notnull.
+    Cursor:
+      name: cursor
+      in: query
+      schema: { type: string }
+      description: "`next_cursor` of the previous page. Valid only for the same sort and order."
+    Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+
+  requestBodies:
+    Reason:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [reason]
+            additionalProperties: false
+            properties: { reason: { $ref: "#/components/schemas/Reason" } }
+    Note:
+      required: true
+      content:
+        application/json:
+          schema: { type: object, additionalProperties: false, properties: { note: { type: string } } }
+    Value:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [reason, data]
+            additionalProperties: false
+            properties:
+              reason: { $ref: "#/components/schemas/Reason" }
+              data: { type: object, required: [value], properties: { value: { description: Any JSON. } } }
+    Device:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [reason, data]
+            additionalProperties: false
+            properties:
+              reason: { $ref: "#/components/schemas/Reason" }
+              data:
+                type: object
+                properties:
+                  platform: { type: string, enum: [android, ios] }
+                  device_id: { type: string, maxLength: 200 }
+                  token: { type: string, maxLength: 4096 }
+                  is_active: { type: boolean }
+                  user_ip: { type: [string, "null"] }
+                  primary: { type: boolean }
+
+  responses:
+    Page:
+      description: One page of the table
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [items, next_cursor, sort, order]
+            properties:
+              items: { type: array, items: { type: object } }
+              next_cursor: { type: string, description: Empty on the last page. }
+              total: { type: integer, description: First page only. }
+              sort: { type: string }
+              order: { type: string, enum: [asc, desc] }
+    Executed:
+      description: Done
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [status, result]
+            properties:
+              status: { type: string, enum: [executed] }
+              result: { type: [object, "null"] }
+    Pending:
+      description: Waiting for a second admin. The request expires after 24 hours.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [status, approval_id, action]
+            properties:
+              status: { type: string, enum: [pending_approval] }
+              approval_id: { type: string, format: uuid }
+              action: { type: string }
+    Decided:
+      description: Outcome. `failed` carries `error` and can be retried.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [status]
+            properties:
+              status: { type: string, enum: [executed, rejected, failed] }
+              result: { type: [object, "null"] }
+              error: { type: string }
+    Error:
+      description: Problem details (400, 401, 403, 404, 409, 429, 500, 503)
+      content:
+        application/problem+json:
+          schema:
+            type: object
+            required: [type, title, status, code, request_id]
+            additionalProperties: true
+            properties:
+              type: { type: string, format: uri }
+              title: { type: string }
+              status: { type: integer }
+              code: { type: string }
+              request_id: { type: string }
+
+  schemas:
+    Reason: { type: string, minLength: 3, description: Why. Recorded in the audit log. }
+    Role: { type: string, enum: [support, finance, trust_safety, catalog, superadmin] }
+    Roles: { type: array, minItems: 1, items: { $ref: "#/components/schemas/Role" } }
+    RiskTier: { type: string, enum: [trusted, standard, limited] }
+    Tier: { type: string, enum: [lite, standard, frontier] }
+    Modality: { type: string, enum: [text, image, video] }
+    Slug: { type: string, pattern: "^[a-z0-9][a-z0-9._-]{1,63}$" }
+    UserWrite:
+      type: object
+      properties:
+        name: { type: string, maxLength: 60 }
+        email: { type: [string, "null"], description: Null or empty clears it. }
+        phone: { type: [string, "null"], description: Bangladeshi mobile. Null or empty clears it. }
+        risk_tier: { $ref: "#/components/schemas/RiskTier" }
+        status: { type: string, enum: [active, restricted, suspended] }
+    ModelSettings:
+      type: object
+      properties:
+        provider_model_id: { type: string }
+        modes: { type: array, minItems: 1, items: { $ref: "#/components/schemas/Modality" } }
+        cost_type: { type: string, enum: [low, medium, high] }
+        empty_retries: { type: integer, minimum: 0, maximum: 5 }
+        timeout_s: { type: integer, minimum: 10, maximum: 600 }
+        base_url: { type: string }
+        temperature: { type: [number, "null"], minimum: 0, maximum: 2 }
+        top_p: { type: [number, "null"], exclusiveMinimum: 0, maximum: 1 }
+        top_k: { type: [integer, "null"], minimum: 1 }
+        reasoning_effort: { type: [string, "null"], enum: [none, minimal, low, medium, high, null] }
+        capabilities: { type: object }
+    UsageRow:
+      type: object
+      properties:
+        key: { type: string }
+        generations: { type: integer }
+        in_tokens: { type: integer }
+        out_tokens: { type: integer }
+        credits_mc: { type: integer }
+        provider_cost_usd_micros: { type: integer }
+        failed: { type: integer }
+        avg_ttft_ms: { type: [integer, "null"] }

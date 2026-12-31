@@ -1,0 +1,930 @@
+openapi: 3.1.0
+info:
+  title: Tthoron API
+  version: "1"
+  description: |
+    The public API. The web app calls `/v1/...`. The mobile app calls the same operations with a `/mobile`
+    prefix, `/mobile/v1/...`: choose that server below to try them.
+    The admin console API is described separately, at `/admin/docs`.
+
+    **Units.** `*_mc` is millicredits (1,000 = 1 credit). `*_poisha` is Bangladeshi poisha (100 = ৳1).
+
+    **Signing in here.** Call `POST /v1/auth/otp/send`, then `POST /v1/auth/otp/verify` with the
+    `dev_code` (returned in local/dev only), and paste `access_token` into **Authorize**.
+
+    **Errors** are `application/problem+json` with a stable `code`.
+    Request bodies are limited to 1 MB and unknown fields are rejected.
+servers:
+  - { url: /, description: Web and others }
+  - { url: /mobile, description: "Mobile app (not for /healthz, /readyz and the test checkout)" }
+tags:
+  - { name: Health }
+  - { name: Auth }
+  - { name: Account }
+  - { name: Catalog }
+  - { name: Credits and usage }
+  - { name: Billing }
+  - { name: Payments, description: "Registered only when `app.env` is local or dev: no real payment gateway exists yet." }
+  - { name: Chat }
+security:
+  - bearerAuth: []
+
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      operationId: getHealth
+      summary: Process is up
+      security: []
+      responses:
+        "200": { description: Up, content: { application/json: { schema: { $ref: "#/components/schemas/Ok" } } } }
+  /readyz:
+    get:
+      tags: [Health]
+      operationId: getReadiness
+      summary: Database and state store are reachable
+      security: []
+      responses:
+        "200": { description: Ready, content: { application/json: { schema: { $ref: "#/components/schemas/Ok" } } } }
+        "503":
+          description: Not ready. `db` or `redis` carries the error text.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties: { ok: { type: boolean }, db: { type: string }, redis: { type: string } }
+
+  /v1/auth/otp/channels:
+    get:
+      tags: [Auth]
+      operationId: listOtpChannels
+      summary: Channels that can deliver sign-in codes
+      security: []
+      responses:
+        "200":
+          description: Enabled channels
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [channels]
+                properties:
+                  channels: { type: array, items: { $ref: "#/components/schemas/OtpChannel" } }
+  /v1/auth/otp/send:
+    post:
+      tags: [Auth]
+      operationId: sendOtp
+      summary: Send a sign-in code
+      description: "Limits: 3 per destination per 10 minutes, 20 per IP per hour, and a daily cap on SMS and WhatsApp."
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [channel, destination]
+              additionalProperties: false
+              properties:
+                channel: { $ref: "#/components/schemas/OtpChannel" }
+                destination: { type: string, description: "Email address, or a Bangladeshi mobile number (+8801… or 01…)." }
+            example: { channel: email, destination: you@example.com }
+      responses:
+        "202":
+          description: Code issued
+          content: { application/json: { schema: { $ref: "#/components/schemas/OtpChallenge" } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "502": { $ref: "#/components/responses/ProviderDown" }
+  /v1/auth/otp/verify:
+    post:
+      tags: [Auth]
+      operationId: verifyOtp
+      summary: Exchange a code for tokens (creates the account on first sign-in)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge_id, code]
+              additionalProperties: false
+              properties:
+                challenge_id: { type: string }
+                code: { type: string, description: Six digits. }
+                device_id: { type: string, description: A UUID. A new one is generated if it is missing or not a UUID. }
+                display_name: { type: string, description: Used only when the account is created. Cut to 60 bytes. }
+      responses:
+        "200": { description: Signed in, content: { application/json: { schema: { $ref: "#/components/schemas/Tokens" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /v1/auth/refresh:
+    post:
+      tags: [Auth]
+      operationId: refreshTokens
+      summary: Rotate the refresh token
+      description: Presenting an already-rotated token revokes the whole session (`auth.reuse_detected`).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              additionalProperties: false
+              properties: { refresh_token: { type: string } }
+      responses:
+        "200": { description: New tokens, content: { application/json: { schema: { $ref: "#/components/schemas/Tokens" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: End this session
+      responses:
+        "204": { description: Signed out }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v1/config:
+    get:
+      tags: [Catalog]
+      operationId: getConfig
+      summary: Remote config for clients
+      security: []
+      responses:
+        "200":
+          description: Config
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [min_app_version, maintenance, features]
+                properties:
+                  min_app_version: { type: string }
+                  maintenance:
+                    type: object
+                    properties: { enabled: { type: boolean }, message: { type: string } }
+                  features: { type: object, additionalProperties: { type: boolean } }
+  /v1/models:
+    get:
+      tags: [Catalog]
+      operationId: listModels
+      summary: Models and the default per modality
+      security: []
+      parameters:
+        - { name: modality, in: query, schema: { $ref: "#/components/schemas/Modality" } }
+      responses:
+        "200":
+          description: Models that are not disabled and have a published price
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, defaults]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Model" } }
+                  defaults:
+                    type: object
+                    description: Modality to default model id.
+                    additionalProperties: { type: string }
+  /v1/prompt-categories:
+    get:
+      tags: [Catalog]
+      operationId: listPromptCategories
+      summary: Conversation categories
+      security: []
+      responses:
+        "200":
+          description: Active categories, without their prompt text
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, name]
+                      properties: { id: { type: string }, name: { type: string } }
+  /v1/plans:
+    get:
+      tags: [Catalog]
+      operationId: listPlans
+      summary: Plans on offer
+      security: []
+      responses:
+        "200":
+          description: Plans by rank
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties: { items: { type: array, items: { $ref: "#/components/schemas/Plan" } } }
+  /v1/products:
+    get:
+      tags: [Catalog]
+      operationId: listProducts
+      summary: Top-up packs and custom top-up rates
+      security: []
+      responses:
+        "200":
+          description: Packs by price
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, min_topup_poisha, custom_credits_per_taka_mc]
+                properties:
+                  items:
+                    type: [array, "null"]
+                    items:
+                      type: object
+                      required: [id, kind, price_poisha, credits_mc]
+                      properties:
+                        id: { type: string }
+                        kind: { type: string, enum: [topup] }
+                        price_poisha: { type: integer, format: int64 }
+                        credits_mc: { type: integer, format: int64 }
+                  min_topup_poisha: { type: integer }
+                  custom_credits_per_taka_mc: { type: integer }
+  /v1/estimate:
+    post:
+      tags: [Catalog]
+      operationId: estimateCost
+      summary: Estimated cost range of a reply
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model_id]
+              additionalProperties: false
+              properties: { model_id: { type: string }, input_tokens: { type: integer, minimum: 0 } }
+      responses:
+        "200":
+          description: From a short reply to a full-length one
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [min_mc, max_mc]
+                properties: { min_mc: { type: integer, format: int64 }, max_mc: { type: integer, format: int64 } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v1/me:
+    get:
+      tags: [Account]
+      operationId: getMe
+      summary: Profile and effective limits
+      responses:
+        "200": { description: Profile, content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [Account]
+      operationId: updateMe
+      summary: Change name or language
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                display_name: { type: string, minLength: 1, maxLength: 60 }
+                locale: { type: string, enum: [en, bn] }
+      responses:
+        "200": { description: Updated profile, content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/devices:
+    get:
+      tags: [Account]
+      operationId: listDevices
+      summary: This user's devices
+      responses:
+        "200":
+          description: Newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties: { items: { type: array, items: { $ref: "#/components/schemas/Device" } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    put:
+      tags: [Account]
+      operationId: registerDevice
+      summary: Register or refresh this device for push notifications
+      description: Idempotent per platform and `device_id`. The device becomes active and primary.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [platform, device_id]
+              additionalProperties: false
+              properties:
+                platform: { type: string, enum: [android, ios] }
+                device_id: { type: string, maxLength: 200 }
+                token: { type: string, maxLength: 4096, description: FCM or APNs token. May be empty. }
+      responses:
+        "200": { description: The device, content: { application/json: { schema: { $ref: "#/components/schemas/Device" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/devices/{id}:
+    delete:
+      tags: [Account]
+      operationId: deactivateDevice
+      summary: Stop notifications to a device
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: Deactivated, content: { application/json: { schema: { $ref: "#/components/schemas/Ok" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/credits/wallet:
+    get:
+      tags: [Credits and usage]
+      operationId: getWallet
+      summary: Balance (tops up today's allowance first)
+      responses:
+        "200": { description: Wallet, content: { application/json: { schema: { $ref: "#/components/schemas/Wallet" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/credits/ledger:
+    get:
+      tags: [Credits and usage]
+      operationId: listLedger
+      summary: Credit history, newest first, 30 per page
+      parameters:
+        - { name: cursor, in: query, schema: { type: string, format: uuid }, description: "`next_cursor` of the previous page." }
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/LedgerEntry" } }
+                  next_cursor: { type: [string, "null"], format: uuid }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/usage/summary:
+    get:
+      tags: [Credits and usage]
+      operationId: getUsageSummary
+      summary: Usage grouped by day, model or mode
+      parameters:
+        - { name: range, in: query, schema: { type: string, enum: [7d, 30d, 90d], default: 7d } }
+        - { name: group_by, in: query, schema: { type: string, enum: [day, model, mode], default: day } }
+      responses:
+        "200":
+          description: Rows and their total
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/UsageRow" } }
+                  total: { $ref: "#/components/schemas/UsageRow" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v1/billing/subscription:
+    get:
+      tags: [Billing]
+      operationId: getSubscription
+      summary: Current plan (Bronze when there is no paid one)
+      responses:
+        "200": { description: Subscription, content: { application/json: { schema: { $ref: "#/components/schemas/Subscription" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/billing/subscription/cancel:
+    post:
+      tags: [Billing]
+      operationId: cancelSubscription
+      summary: Cancel at the end of the period
+      responses:
+        "200": { description: Subscription, content: { application/json: { schema: { $ref: "#/components/schemas/Subscription" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /v1/billing/subscription/resume:
+    post:
+      tags: [Billing]
+      operationId: resumeSubscription
+      summary: Undo a pending cancellation
+      responses:
+        "200": { description: Subscription, content: { application/json: { schema: { $ref: "#/components/schemas/Subscription" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/payments/intents:
+    get:
+      tags: [Payments]
+      operationId: listPaymentIntents
+      summary: Last 30 payments
+      responses:
+        "200":
+          description: Newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties: { items: { type: array, items: { $ref: "#/components/schemas/PaymentIntent" } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [Payments]
+      operationId: createPaymentIntent
+      summary: Start a top-up or a subscription payment
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [purpose, ref_id]
+              additionalProperties: false
+              properties:
+                purpose: { type: string, enum: [topup, subscription] }
+                ref_id: { type: string, description: "A product id, `custom` for a custom top-up, or a plan id." }
+                amount_poisha: { type: integer, format: int64, minimum: 500, maximum: 5000000, description: Custom top-up only. Whole taka. }
+                gateway: { type: string, enum: [fake], default: fake }
+      responses:
+        "200": { description: The intent (the same one when the key is replayed), content: { application/json: { schema: { $ref: "#/components/schemas/PaymentIntent" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /v1/payments/intents/{id}:
+    get:
+      tags: [Payments]
+      operationId: getPaymentIntent
+      summary: One payment
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: The intent, content: { application/json: { schema: { $ref: "#/components/schemas/PaymentIntent" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /pay/fake/{id}:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Payments]
+      operationId: getFakeCheckout
+      summary: Test checkout page
+      security: []
+      responses:
+        "200": { description: HTML page, content: { text/html: { schema: { type: string } } } }
+        "404": { description: Unknown intent }
+    post:
+      tags: [Payments]
+      operationId: submitFakeCheckout
+      summary: Pay or cancel a test payment
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties: { action: { type: string, enum: [pay, cancel], description: Anything but `pay` cancels. } }
+      responses:
+        "303": { description: Redirect to the web app's wallet page }
+        "404": { description: Unknown intent }
+
+  /v1/conversations:
+    get:
+      tags: [Chat]
+      operationId: listConversations
+      summary: Conversations, pinned first, 30 per page
+      parameters:
+        - { name: cursor, in: query, schema: { type: string }, description: "`next_cursor` of the previous page." }
+        - { name: q, in: query, schema: { type: string, minLength: 2, maxLength: 64 }, description: Title search. }
+        - { name: archived, in: query, schema: { type: boolean, default: false } }
+      responses:
+        "200":
+          description: One page. `next_cursor` is empty on the last one.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Conversation" } }
+                  next_cursor: { type: string }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [Chat]
+      operationId: createConversation
+      summary: Start a conversation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                model_id: { type: string }
+                mode: { type: string, default: chat }
+                category_id: { type: string }
+            example: {}
+      responses:
+        "200": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/conversations/{id}:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Chat]
+      operationId: getConversation
+      summary: One conversation
+      responses:
+        "200": { description: Conversation, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [Chat]
+      operationId: updateConversation
+      summary: Rename, pin, archive, categorise, delete or restore
+      description: With `deleted` true only `id` is meaningful in the response. `deleted` false restores within 7 days.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                title: { type: string, minLength: 1, maxLength: 120 }
+                category_id: { type: string, description: An empty string clears it. }
+                pinned: { type: boolean }
+                archived: { type: boolean }
+                deleted: { type: boolean }
+      responses:
+        "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [Chat]
+      operationId: deleteConversation
+      summary: Delete (restorable for 7 days)
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema: { type: object, required: [deleted], properties: { deleted: { type: boolean } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /v1/conversations/{id}/messages:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [Chat]
+      operationId: listMessages
+      summary: The current branch, oldest first (at most 400)
+      responses:
+        "200":
+          description: Messages
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties: { items: { type: array, items: { $ref: "#/components/schemas/Message" } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [Chat]
+      operationId: sendMessage
+      summary: Send a message and stream the reply
+      description: |
+        Replaying an `Idempotency-Key` within 24 hours reattaches to the same generation.
+        The reply keeps generating, and is charged, if the client disconnects.
+        Swagger UI shows the stream only after it ends.
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              additionalProperties: false
+              properties:
+                content: { type: string, minLength: 1, maxLength: 100000 }
+                model_id: { type: string, description: "Defaults to the conversation's model, then the text default." }
+                parent_id: { type: string, format: uuid, description: Branch after this message. }
+                root: { type: boolean, description: Branch from the top. Not together with `parent_id`. }
+            example: { content: Hello }
+      responses:
+        "200": { $ref: "#/components/responses/Stream" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "402": { $ref: "#/components/responses/PaymentRequired" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "502": { $ref: "#/components/responses/ProviderDown" }
+  /v1/generations/{id}/stream:
+    get:
+      tags: [Chat]
+      operationId: streamGeneration
+      summary: Reattach to a reply
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: Last-Event-ID, in: header, schema: { type: integer, minimum: 0 }, description: Replay only events after this one. }
+      responses:
+        "200": { $ref: "#/components/responses/Stream" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /v1/generations/{id}/cancel:
+    post:
+      tags: [Chat]
+      operationId: cancelGeneration
+      summary: Stop a reply
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "202": { description: "Cancel requested, or the reply had already ended" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "`access_token` from sign-in. Lasts 15 minutes."
+
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, maxLength: 100 }
+      description: A new value for each action; the same value when retrying it.
+
+  responses:
+    Stream:
+      description: |
+        Server-sent events. Each has an `id`, an `event` name and JSON `data`; `: hb` comments are heartbeats.
+
+        | event | data |
+        |---|---|
+        | `meta` | `generation_id`, `message_id`, `user_message_id`, `conversation_id`, `model_id`, `hold_mc`, `fallback_from`, `lane` |
+        | `delta` | `t` (next piece of text) |
+        | `error` | `code`, `retryable` |
+        | `usage` | `in`, `out`, `credits_mc`, `provider` |
+        | `done` | `status`: `complete`, `interrupted`, `failed` or `cancelled` |
+      content:
+        text/event-stream:
+          schema: { type: string }
+    BadRequest:
+      description: Invalid input (`validation.*`, `auth.otp_invalid`)
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    Unauthorized:
+      description: Missing, invalid or expired token (`auth.*`)
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    PaymentRequired:
+      description: "`credits.insufficient`"
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    Forbidden:
+      description: Not allowed (`plan.*`, `account.suspended`)
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    NotFound:
+      description: "`not_found`"
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    Conflict:
+      description: "`conflict*`"
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    TooManyRequests:
+      description: "`rate_limited`, `auth.otp_locked`"
+      headers:
+        Retry-After: { schema: { type: integer }, description: Seconds. Not always present. }
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    ProviderDown:
+      description: "`provider.unavailable`"
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, code, request_id]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string, description: Message fit to show the user. }
+        status: { type: integer }
+        code: { type: string }
+        request_id: { type: string }
+      additionalProperties: true
+    Ok:
+      type: object
+      required: [ok]
+      properties: { ok: { type: boolean } }
+    Modality: { type: string, enum: [text, image, video] }
+    OtpChannel: { type: string, enum: [email, sms, whatsapp] }
+    OtpChallenge:
+      type: object
+      required: [challenge_id, expires_in]
+      properties:
+        challenge_id: { type: string }
+        expires_in: { type: integer, description: Seconds. }
+        dev_code: { type: string, description: Local and dev only. }
+    Tokens:
+      type: object
+      required: [access_token, refresh_token, expires_in, is_new_user]
+      properties:
+        access_token: { type: string }
+        refresh_token: { type: string }
+        expires_in: { type: integer }
+        is_new_user: { type: boolean }
+    Entitlements:
+      type: object
+      properties:
+        plan_id: { type: string }
+        paid: { type: boolean }
+        features:
+          type: object
+          properties: { text: { type: boolean }, image: { type: boolean }, video: { type: boolean } }
+        tiers: { type: [array, "null"], items: { type: string } }
+        upstreams: { type: [array, "null"], items: { type: string } }
+        daily_allowance_mc: { type: integer, format: int64 }
+        concurrency: { type: integer }
+        rpm: { type: integer }
+        max_input_tokens: { type: integer }
+        images_per_day: { type: integer }
+        videos_per_day: { type: integer }
+        weave_max: { type: integer }
+        topup_unlock: { type: boolean }
+    Me:
+      type: object
+      required: [id, display_name, email, phone, locale, created_at, workspace_id, entitlements]
+      properties:
+        id: { type: string, format: uuid }
+        display_name: { type: string }
+        email: { type: [string, "null"] }
+        phone: { type: [string, "null"] }
+        locale: { type: string, enum: [en, bn] }
+        created_at: { type: string, format: date-time }
+        workspace_id: { type: string, format: uuid }
+        entitlements: { $ref: "#/components/schemas/Entitlements" }
+    Device:
+      type: object
+      required: [id, platform, device_id, is_active, primary, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        platform: { type: string, enum: [android, ios] }
+        device_id: { type: string }
+        is_active: { type: boolean }
+        primary: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Model:
+      type: object
+      required: [id, provider_id, display_name, description, tier, capabilities, context_window, max_output, status, sort, modes, cost_type, price]
+      properties:
+        id: { type: string }
+        provider_id: { type: string }
+        display_name: { type: string }
+        description: { type: string }
+        tier: { type: string, enum: [lite, standard, frontier] }
+        capabilities: {}
+        context_window: { type: integer }
+        max_output: { type: integer }
+        status: { type: string, enum: [active, degraded] }
+        sort: { type: integer }
+        modes: { type: array, items: { $ref: "#/components/schemas/Modality" } }
+        cost_type: { type: string, enum: [low, medium, high] }
+        price:
+          type: object
+          required: [id, in_mc_per_1k, out_mc_per_1k, image_mc]
+          properties:
+            id: { type: string, format: uuid }
+            in_mc_per_1k: { type: integer, format: int64 }
+            out_mc_per_1k: { type: integer, format: int64 }
+            image_mc: { type: integer, format: int64 }
+    Plan:
+      type: object
+      required: [id, name, rank, price_poisha, period, monthly_credits_mc, entitlements]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        rank: { type: integer }
+        price_poisha: { type: integer, format: int64 }
+        period: { type: string }
+        monthly_credits_mc: { type: integer, format: int64 }
+        entitlements: { type: object }
+    Wallet:
+      type: object
+      required: [balance_mc, held_mc, available_mc, buckets]
+      properties:
+        balance_mc: { type: integer, format: int64 }
+        held_mc: { type: integer, format: int64 }
+        available_mc: { type: integer, format: int64 }
+        buckets:
+          type: array
+          items:
+            type: object
+            required: [source, remaining_mc, expires_at]
+            properties:
+              source: { type: string, enum: [daily, plan, promo, topup, adjust] }
+              remaining_mc: { type: integer, format: int64 }
+              expires_at: { type: string, format: date-time }
+    LedgerEntry:
+      type: object
+      required: [id, kind, amount_mc, balance_after_mc, label, ref_type, ref_id, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        kind: { type: string, enum: [grant, debit, refund, expire, adjust, reversal] }
+        amount_mc: { type: integer, format: int64 }
+        balance_after_mc: { type: integer, format: int64 }
+        label: { type: string }
+        ref_type: { type: string }
+        ref_id: { type: [string, "null"], format: uuid }
+        created_at: { type: string, format: date-time }
+    UsageRow:
+      type: object
+      required: [key, requests, in_tokens, out_tokens, credits_mc]
+      properties:
+        key: { type: string }
+        requests: { type: integer }
+        in_tokens: { type: integer, format: int64 }
+        out_tokens: { type: integer, format: int64 }
+        credits_mc: { type: integer, format: int64 }
+    Subscription:
+      type: object
+      required: [id, plan_id, status, current_period_end, cancel_at_period_end]
+      properties:
+        id: { type: [string, "null"], format: uuid }
+        plan_id: { type: string }
+        status: { type: string, enum: [active, past_due, cancelled, expired] }
+        current_period_end: { type: [string, "null"], format: date-time }
+        cancel_at_period_end: { type: boolean }
+    PaymentIntent:
+      type: object
+      required: [id, purpose, ref_id, amount_poisha, credits_mc, gateway, gateway_fee_poisha, status, expires_at, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        purpose: { type: string, enum: [topup, subscription] }
+        ref_id: { type: string }
+        amount_poisha: { type: integer, format: int64 }
+        credits_mc: { type: integer, format: int64 }
+        gateway: { type: string }
+        gateway_fee_poisha: { type: integer, format: int64 }
+        status: { type: string, enum: [created, pending, succeeded, failed, cancelled, expired, review, refunded, partially_refunded, disputed] }
+        checkout_url: { type: string, format: uri, description: Only on create. }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+    Conversation:
+      type: object
+      required: [id, title, mode, model_id, category_id, head_message_id, pinned, archived, last_message_at, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        mode: { type: string }
+        model_id: { type: [string, "null"] }
+        category_id: { type: [string, "null"] }
+        head_message_id: { type: [string, "null"], format: uuid }
+        pinned: { type: boolean }
+        archived: { type: boolean }
+        last_message_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+    Message:
+      type: object
+      required: [id, parent_id, role, content, model_id, status, in_tokens, out_tokens, credits_mc, generation_id, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        parent_id: { type: [string, "null"], format: uuid }
+        role: { type: string, enum: [system, user, assistant, tool] }
+        content: { type: string }
+        model_id: { type: [string, "null"] }
+        status: { type: string, enum: [complete, streaming, cancelled, interrupted, failed, blocked] }
+        in_tokens: { type: integer }
+        out_tokens: { type: integer }
+        credits_mc: { type: integer, format: int64 }
+        generation_id: { type: [string, "null"], format: uuid }
+        created_at: { type: string, format: date-time }

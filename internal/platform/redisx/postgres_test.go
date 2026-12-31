@@ -11,21 +11,27 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Runs against a migrated database: TEST_DB_DSN=postgres://... go test ./internal/platform/redisx
-func newPG(t *testing.T) (*Postgres, string) {
+func newPG(t *testing.T, mode pgx.QueryExecMode) (*Postgres, string) {
 	dsn := os.Getenv("TEST_DB_DSN")
 	if dsn == "" {
 		t.Skip("TEST_DB_DSN not set")
 	}
-	pool, err := pgxpool.New(context.Background(), dsn)
+	pc, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc.ConnConfig.DefaultQueryExecMode = mode
+	pool, err := pgxpool.NewWithConfig(context.Background(), pc)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	p := NewPostgres(pool, slog.New(slog.NewTextHandler(io.Discard, nil)), 0)
+	p := NewPostgres(pool, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	t.Cleanup(func() { _ = p.Close() })
 	pre := "test:" + uuid.NewString() + ":"
 	t.Cleanup(func() {
@@ -36,8 +42,17 @@ func newPG(t *testing.T) (*Postgres, string) {
 	return p, pre
 }
 
-func TestPostgresAllow(t *testing.T) {
-	p, pre := newPG(t)
+// eachMode runs a test with the driver settings of a direct connection and of a transaction pooler
+// (platform/db): the pooler one sends parameters without knowing the column types.
+func eachMode(t *testing.T, test func(t *testing.T, mode pgx.QueryExecMode)) {
+	t.Run("direct", func(t *testing.T) { test(t, pgx.QueryExecModeCacheStatement) })
+	t.Run("transaction pooler", func(t *testing.T) { test(t, pgx.QueryExecModeExec) })
+}
+
+func TestPostgresAllow(t *testing.T) { eachMode(t, testAllow) }
+
+func testAllow(t *testing.T, mode pgx.QueryExecMode) {
+	p, pre := newPG(t, mode)
 	ctx := context.Background()
 	var allowed atomic.Int32
 	var wg sync.WaitGroup
@@ -63,8 +78,10 @@ func TestPostgresAllow(t *testing.T) {
 	}
 }
 
-func TestPostgresSlots(t *testing.T) {
-	p, pre := newPG(t)
+func TestPostgresSlots(t *testing.T) { eachMode(t, testSlots) }
+
+func testSlots(t *testing.T, mode pgx.QueryExecMode) {
+	p, pre := newPG(t, mode)
 	ctx := context.Background()
 	user := pre + "u"
 	var got atomic.Int32
@@ -106,8 +123,10 @@ func TestPostgresSlots(t *testing.T) {
 	}
 }
 
-func TestPostgresKVAndHash(t *testing.T) {
-	p, pre := newPG(t)
+func TestPostgresKVAndHash(t *testing.T) { eachMode(t, testKVAndHash) }
+
+func testKVAndHash(t *testing.T, mode pgx.QueryExecMode) {
+	p, pre := newPG(t, mode)
 	ctx := context.Background()
 
 	if _, ok, _ := p.Get(ctx, pre+"k"); ok {
@@ -139,8 +158,11 @@ func TestPostgresKVAndHash(t *testing.T) {
 	if n, _ := p.IncrHash(ctx, h, "tries"); n != 0 {
 		t.Fatalf("incr on missing hash = %d", n)
 	}
-	_ = p.PutHash(ctx, h, map[string]string{"code": "123", "tries": "0"}, time.Minute)
-	_ = p.PutHash(ctx, h, map[string]string{"extra": "x"}, time.Minute)
+	for _, f := range []map[string]string{{"code": "123", "tries": "0"}, {"extra": "x"}} {
+		if err := p.PutHash(ctx, h, f, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for want := int64(1); want <= 3; want++ {
 		if n, err := p.IncrHash(ctx, h, "tries"); err != nil || n != want {
 			t.Fatalf("incr = %d %v, want %d", n, err, want)
@@ -155,7 +177,7 @@ func TestPostgresKVAndHash(t *testing.T) {
 	}
 
 	_ = p.Set(ctx, pre+"old", "v", -time.Second)
-	if err := p.Sweep(ctx); err != nil {
-		t.Fatal(err)
+	if n, err := p.Sweep(ctx); err != nil || n == 0 {
+		t.Fatalf("sweep = %d %v", n, err)
 	}
 }
