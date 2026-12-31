@@ -50,3 +50,11 @@ func TestChannelsAndDeliveryErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestContactColumn(t *testing.T) {
+	for ch, want := range map[string]string{"email": "email", "sms": "phone_e164", "whatsapp": "phone_e164"} {
+		if got := contactColumn(ch); got != want {
+			t.Errorf("%s = %s, want %s", ch, got, want)
+		}
+	}
+}

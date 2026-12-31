@@ -226,6 +226,15 @@ func (s *Service) CheckOTP(ctx context.Context, challengeID, code string) (chann
 	return h["channel"], h["dest"], nil
 }
 
+// contactColumn is the app.users column that holds a channel's destination. SMS and WhatsApp both
+// reach a phone number, so they sign in to the same account.
+func contactColumn(channel string) string {
+	if channel == "email" {
+		return "email"
+	}
+	return "phone_e164"
+}
+
 func (s *Service) VerifyOTP(ctx context.Context, ip, ua string, req VerifyReq) (Tokens, error) {
 	channel, dest, err := s.CheckOTP(ctx, req.ChallengeID, req.Code)
 	if err != nil {
@@ -241,10 +250,7 @@ func (s *Service) VerifyOTP(ctx context.Context, ip, ua string, req VerifyReq) (
 	var userID, wsID uuid.UUID
 	var risk string
 	isNew := false
-	col := "email"
-	if h["channel"] == "sms" {
-		col = "phone_e164"
-	}
+	col := contactColumn(h["channel"])
 	err = s.db.WithTx(ctx, func(ctx context.Context) error {
 		var u struct {
 			ID       uuid.UUID
