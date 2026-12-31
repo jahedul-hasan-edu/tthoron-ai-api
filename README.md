@@ -53,4 +53,9 @@ go run ./cmd/api
 - API: `http://localhost:1000` (`/healthz` returns `{"ok":true}`)
 - Admin API: `http://localhost:9090`
 
-Tests: `go test ./...`
+Tests: `go test ./...`. The database tests are skipped unless `TEST_DB_DSN` (and `ADMIN_TEST_DSN`) point at a migrated **local** Postgres:
+
+```powershell
+$env:TEST_DB_DSN = $env:ADMIN_TEST_DSN = "postgres://postgres:postgres@localhost:5433/tthoron?sslmode=disable"
+go test ./...
+```

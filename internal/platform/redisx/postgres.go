@@ -2,6 +2,7 @@ package redisx
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,42 +19,23 @@ import (
 type Postgres struct {
 	pool *pgxpool.Pool
 	log  *slog.Logger
-	stop context.CancelFunc
 }
 
-// NewPostgres uses the given pool (it does not own it) and sweeps expired rows every sweepEvery.
-func NewPostgres(pool *pgxpool.Pool, log *slog.Logger, sweepEvery time.Duration) *Postgres {
-	ctx, stop := context.WithCancel(context.Background())
-	p := &Postgres{pool: pool, log: log, stop: stop}
-	if sweepEvery > 0 {
-		go p.sweepLoop(ctx, sweepEvery)
-	}
-	return p
+// NewPostgres uses the given pool (it does not own it).
+func NewPostgres(pool *pgxpool.Pool, log *slog.Logger) *Postgres {
+	return &Postgres{pool: pool, log: log}
 }
 
-func (p *Postgres) sweepLoop(ctx context.Context, every time.Duration) {
-	t := time.NewTicker(every)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			if err := p.Sweep(ctx); err != nil && ctx.Err() == nil {
-				p.log.Warn("ephemeral sweep failed", "err", err)
-			}
-		}
-	}
-}
-
-// Sweep deletes expired rows. Readers already ignore them; this only keeps the tables small.
-func (p *Postgres) Sweep(ctx context.Context) error {
+// Sweep deletes expired rows and returns how many. Readers already ignore them; this only keeps the
+// tables small. The periodic jobs call it (internal/app/jobs.go).
+func (p *Postgres) Sweep(ctx context.Context) (int64, error) {
 	now := time.Now()
-	if _, err := p.pool.Exec(ctx, `DELETE FROM app.ephemeral WHERE expires_at <= $1`, now); err != nil {
-		return err
+	a, err := p.pool.Exec(ctx, `DELETE FROM app.ephemeral WHERE expires_at <= $1`, now)
+	if err != nil {
+		return 0, err
 	}
-	_, err := p.pool.Exec(ctx, `DELETE FROM app.ephemeral_slots WHERE expires_at <= $1`, now)
-	return err
+	b, err := p.pool.Exec(ctx, `DELETE FROM app.ephemeral_slots WHERE expires_at <= $1`, now)
+	return a.RowsAffected() + b.RowsAffected(), err
 }
 
 func (p *Postgres) Allow(ctx context.Context, key string, limit int, window time.Duration) (bool, time.Duration, error) {
@@ -127,13 +109,19 @@ func (p *Postgres) Denied(ctx context.Context, sid string) (bool, error) {
 
 // PutHash merges fields into a live hash (like Redis HSET) or starts a new one, and resets the expiry.
 func (p *Postgres) PutHash(ctx context.Context, key string, fields map[string]string, ttl time.Duration) error {
+	// As JSON text, not a Go map: behind a transaction pooler pgx doesn't learn the column's type, so it
+	// can't encode a map (and sign-in codes would not be stored).
+	h, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
 	now := time.Now()
-	_, err := p.pool.Exec(ctx, `
-INSERT INTO app.ephemeral (key, h, expires_at) VALUES ($1, $2, $3)
+	_, err = p.pool.Exec(ctx, `
+INSERT INTO app.ephemeral (key, h, expires_at) VALUES ($1, $2::jsonb, $3)
 ON CONFLICT (key) DO UPDATE SET
   h          = CASE WHEN app.ephemeral.expires_at <= $4 THEN EXCLUDED.h ELSE app.ephemeral.h || EXCLUDED.h END,
   val        = CASE WHEN app.ephemeral.expires_at <= $4 THEN '' ELSE app.ephemeral.val END,
-  expires_at = EXCLUDED.expires_at`, key, fields, now.Add(ttl), now)
+  expires_at = EXCLUDED.expires_at`, key, string(h), now.Add(ttl), now)
 	return err
 }
 
@@ -191,5 +179,5 @@ func (p *Postgres) Del(ctx context.Context, key string) error {
 
 func (p *Postgres) Ping(ctx context.Context) error { return p.pool.Ping(ctx) }
 
-// Close stops the sweeper. The pool belongs to the caller.
-func (p *Postgres) Close() error { p.stop(); return nil }
+// Close does nothing: the pool belongs to the caller.
+func (p *Postgres) Close() error { return nil }

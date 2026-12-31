@@ -3,6 +3,7 @@ package chat
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sync"
 	"time"
 
@@ -11,13 +12,13 @@ import (
 
 // Event is one SSE event of a generation (01 §6.3).
 type Event struct {
-	ID   int
-	Name string
-	Data []byte
+	ID   int             `json:"id"`
+	Name string          `json:"name"`
+	Data json.RawMessage `json:"data"`
 }
 
 // run buffers a generation's events so a client can reattach with Last-Event-ID.
-// MVP: in-process. The spec's Redis Streams fan-out replaces this for multi-instance deployments.
+// It serves clients connected to this instance; other instances read the saved copy (relay.go).
 type run struct {
 	mu     sync.Mutex
 	userID uuid.UUID
@@ -76,6 +77,13 @@ func (r *run) emit(name string, v any) {
 		}
 	}
 	r.mu.Unlock()
+}
+
+// since returns the events after the first n.
+func (r *run) since(n int) []Event {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.events[n:])
 }
 
 // subscribe returns buffered events after lastID plus a live channel (nil if the run is done).

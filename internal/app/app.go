@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	"tthoron/backend/api"
 	"tthoron/backend/internal/config"
 	"tthoron/backend/internal/modules/admin"
 	"tthoron/backend/internal/modules/auth"
@@ -31,14 +32,15 @@ import (
 )
 
 type App struct {
-	cfg    config.Config
-	log    *slog.Logger
-	db     *db.DB
-	rdb    redisx.Store
-	credit *credit.Service
-	admin  *admin.Service
-	srv    *http.Server
-	asrv   *http.Server
+	cfg        config.Config
+	log        *slog.Logger
+	db         *db.DB
+	rdb        redisx.Store
+	credit     *credit.Service
+	chat       *chat.Service
+	admin      *admin.Service
+	smsBalance func(ctx context.Context) (float64, error) // nil when SMS is off
+	servers    map[string]*http.Server                    // the listeners picked by app.serve
 }
 
 func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error) {
@@ -46,45 +48,38 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 	if err != nil {
 		return nil, err
 	}
-	if err := d.EnsurePartitions(ctx); err != nil {
-		log.Warn("partition maintenance failed (inserts still go to the default partition)", "err", err)
-	}
 	var r redisx.Store
 	switch {
 	case cfg.RedisURL == "" && cfg.StateStore == "memory":
 		log.Warn("STATE_STORE=memory: using the in-memory store (single-instance local dev only)")
 		r = redisx.NewMemory()
 	case cfg.RedisURL == "":
-		r = redisx.NewPostgres(d.Pool, log, 5*time.Minute)
+		r = redisx.NewPostgres(d.Pool, log)
 	default:
 		if r, err = redisx.OpenRedis(ctx, cfg.RedisURL); err != nil {
 			return nil, err
 		}
 	}
 
+	return wire(cfg, log, d, r), nil
+}
+
+// wire builds the modules and registers every route. It does no I/O, so the API contract test can call it
+// without a database.
+func wire(cfg config.Config, log *slog.Logger, d *db.DB, r redisx.Store) *App {
 	cat := catalog.New(d)
 	crd := credit.New(d)
 	sub := subscription.New(d, cat, crd)
 	ent := entitlement.New(cat, sub, crd)
 	usr := user.New(d, crd, ent)
 	var chans auth.Channels
+	var smsBalance func(ctx context.Context) (float64, error)
 	if cfg.Mail.ResendKey != "" {
 		chans.Mail = mailer.NewResend(cfg.Mail.ResendKey, cfg.Mail.From)
 	}
 	if cfg.Phone.SMSNetBDKey != "" {
 		sms := phone.NewSMSNetBD(cfg.Phone.SMSNetBDKey, cfg.Phone.SMSSenderID, 5*time.Minute)
-		chans.SMS = sms
-		go func() { // startup check: catches a wrong key or an empty balance before users do
-			cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			if bal, err := sms.Balance(cctx); err != nil {
-				log.Error("sms.net.bd balance check failed: SMS sign-in may not work", "err", err)
-			} else if bal < 50 {
-				log.Warn("sms.net.bd balance is low", "balance_bdt", bal)
-			} else {
-				log.Info("sms.net.bd ready", "balance_bdt", bal)
-			}
-		}()
+		chans.SMS, smsBalance = sms, sms.Balance
 	}
 	if cfg.Phone.WAToken != "" {
 		chans.WhatsApp = phone.NewWhatsApp(cfg.Phone.WAToken, cfg.Phone.WAPhoneID, cfg.Phone.WATemplate, cfg.Phone.WALang)
@@ -95,7 +90,7 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 	ch := chat.New(d, r, cat, ent, crd, gw, log)
 	use := usage.New(d)
 
-	engine := httpx.NewEngine(log, cfg.WebOrigins, cfg.TrustedProxies)
+	engine := httpx.NewEngine(log, cfg.WebOrigins, cfg.TrustedProxies, cfg.Lambda)
 	engine.GET("/healthz", func(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) })
 	engine.GET("/readyz", func(c *gin.Context) {
 		cctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
@@ -136,17 +131,48 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 	use.Register(authed)
 	adm := admin.New(cfg, d, r, au, cat, crd, sub, log)
 	v1.GET("/config", httpx.Handle(func(c *gin.Context) (any, error) { return adm.PublicConfig(c.Request.Context()) }))
+	if cfg.IsLocal() {
+		api.Docs(engine, api.Public)
+	}
 
-	return &App{cfg: cfg, log: log, db: d, rdb: r, credit: crd, admin: adm,
-		srv:  &http.Server{Addr: cfg.HTTPAddr, Handler: engine, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 120 * time.Second},
-		asrv: &http.Server{Addr: cfg.Admin.Addr, Handler: adm.Engine(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 120 * time.Second}}, nil
+	servers := map[string]*http.Server{}
+	if cfg.Serve != config.ServeAdmin {
+		servers["api"] = newServer(cfg.HTTPAddr, engine)
+	}
+	if cfg.Serve != config.ServeAPI {
+		servers["admin api"] = newServer(cfg.Admin.Addr, adm.Engine())
+	}
+	return &App{cfg: cfg, log: log, db: d, rdb: r, credit: crd, chat: ch, admin: adm, smsBalance: smsBalance, servers: servers}
+}
+
+func newServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 120 * time.Second}
 }
 
 // Run serves until ctx is cancelled, then drains (01 §7.8, simplified).
 func (a *App) Run(ctx context.Context) error {
-	go a.sweeper(ctx)
-	errc := make(chan error, 2)
-	for name, srv := range map[string]*http.Server{"api": a.srv, "admin api": a.asrv} {
+	if a.cfg.Lambda {
+		// Lambda forwards requests to one port and freezes the process between them, so each function
+		// serves one API and cmd/jobs does the maintenance.
+		if a.cfg.Serve == config.ServeAll {
+			return errors.New(`on AWS Lambda, set app.serve (or APP_SERVE) to "api" or "admin"`)
+		}
+	} else {
+		// Before serving: a month whose first row lands in the default partition never gets its own.
+		if err := a.db.EnsurePartitions(ctx); err != nil {
+			a.log.Warn("partition maintenance failed (inserts still go to the default partition)", "err", err)
+		}
+		go func() {
+			if a.smsBalance != nil {
+				if err := a.checkSMS(ctx); err != nil {
+					a.log.Error(err.Error())
+				}
+			}
+			a.jobLoop(ctx)
+		}()
+	}
+	errc := make(chan error, len(a.servers))
+	for name, srv := range a.servers {
 		go func() {
 			a.log.Info(name+" listening", "addr", srv.Addr)
 			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -162,36 +188,16 @@ func (a *App) Run(ctx context.Context) error {
 	a.log.Info("shutting down")
 	sctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	err := errors.Join(a.srv.Shutdown(sctx), a.asrv.Shutdown(sctx))
-	_ = a.rdb.Close()
-	a.db.Close()
-	return err
+	var errs []error
+	for _, srv := range a.servers {
+		errs = append(errs, srv.Shutdown(sctx))
+	}
+	a.Close()
+	return errors.Join(errs...)
 }
 
-// sweeper releases holds left by crashed instances (00 §6.3 step 4).
-func (a *App) sweeper(ctx context.Context) {
-	t := time.NewTicker(time.Minute)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			if n, err := a.credit.SweepExpiredHolds(ctx); err != nil {
-				a.log.Error("hold sweep failed", "err", err)
-			} else if n > 0 {
-				a.log.Warn("released expired holds", "count", n)
-			}
-			if n, err := a.admin.ExpireApprovals(ctx); err != nil {
-				a.log.Error("approval expiry failed", "err", err)
-			} else if n > 0 {
-				a.log.Info("expired stale approvals", "count", n)
-			}
-			if time.Now().Minute() == 0 {
-				if _, err := a.admin.PruneSessions(ctx); err != nil {
-					a.log.Error("admin session prune failed", "err", err)
-				}
-			}
-		}
-	}
+// Close releases the database and store connections.
+func (a *App) Close() {
+	_ = a.rdb.Close()
+	a.db.Close()
 }

@@ -7,9 +7,9 @@ your PC ──ssh -L 9090──▶ 127.0.0.1:9090 ──▶ api admin :9090 (nev
 
 Ephemeral state (rate limits, OTP challenges, session denylist, concurrency slots) is stored in
 Postgres (`migrations/0006_ephemeral_state.sql`, `internal/platform/redisx/postgres.go`), so
-`REDIS_URL` stays empty. Chat streaming, resume and cancel work as in local, because there is
-exactly one API instance. **Do not scale this to two instances**: the chat stream hub is in memory.
-Move to Fargate/Kubernetes per `deploy/SPEC.md` for that.
+`REDIS_URL` stays empty. Chat streams are shared through Postgres too (`migrations/0012_generation_relay.sql`),
+so the API itself can run as several instances (see RUNNING.md). This compose file runs one: the container has
+a fixed address. Move to AWS Lambda or Fargate/Kubernetes (`deploy/SPEC.md`) to scale out.
 
 ## 1. Supabase
 1. Create the project in the region closest to your Lightsail region.
@@ -33,7 +33,7 @@ that work (`["email","sms","whatsapp"]`), so the apps can show only those tabs.
 
 - **SMS:** put the key in `sms.smsnetbd_api_key`. Recharge first: until the first recharge, sms.net.bd
   only delivers to your own registered number (error 421). The API logs the balance at startup
-  and warns below ৳50.
+  and every hour, and warns below ৳50.
 - **WhatsApp:** Meta Business → WhatsApp → create an **Authentication** template (copy-code
   button) and get it approved. Set `whatsapp.token` (a System User permanent token),
   `whatsapp.phone_number_id` and `whatsapp.otp_template`.

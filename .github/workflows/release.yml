@@ -1,0 +1,68 @@
+# Every pull request is tested. A push to main (a merge) is tested, then released to AWS Lambda: see
+# deploy/aws/README.md. There are no stored AWS keys: a run on main gets short-lived ones.
+# Repository variables: AWS_REGION, AWS_STACK, AWS_ARTIFACTS_BUCKET. Repository secrets, so that this public
+# repository's logs don't show the AWS project: AWS_RELEASE_ROLE, AWS_STACK_ROLE.
+name: release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: test-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    services:
+      postgres:
+        image: postgres:17
+        env: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: tthoron }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 3s --health-retries 20
+    env:
+      TEST_DB_DSN: postgres://postgres:postgres@localhost:5432/tthoron?sslmode=disable
+      ADMIN_TEST_DSN: postgres://postgres:postgres@localhost:5432/tthoron?sslmode=disable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod }
+      - run: go vet ./...
+      - run: go run ./cmd/migrate up
+        env: { DB_DSN: "${{ env.TEST_DB_DSN }}" }
+      - run: go test -race -timeout 10m ./...
+
+  release:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    concurrency: # one at a time, and never cut off halfway
+      group: release
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod }
+      - run: python3 deploy/aws/build.py
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_RELEASE_ROLE }}
+          aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
+      - run: bash deploy/aws/release.sh "$STACK" "$BUCKET" "$ROLE"
+        env:
+          STACK: ${{ vars.AWS_STACK }}
+          BUCKET: ${{ vars.AWS_ARTIFACTS_BUCKET }}
+          ROLE: ${{ secrets.AWS_STACK_ROLE }}
