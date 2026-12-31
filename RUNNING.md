@@ -34,6 +34,9 @@ $env:TEST_DB_DSN = $env:ADMIN_TEST_DSN = "postgres://postgres:postgres@localhost
 go test ./...
 ```
 
+After adding a migration, run `python migrations/baseline/generate.py` (it explains its option), so that
+`migrate create` and `migrate seed` match. A test fails if they don't.
+
 ## API docs (Swagger UI)
 
 With `app.env` `local` or `dev`, each listener serves Swagger UI for its own API:
