@@ -119,3 +119,40 @@ func TestWhatsAppAndSMSShareAnAccount(t *testing.T) {
 		}
 	}
 }
+
+// Migration 0013 repairs accounts that WhatsApp sign-in saved with the phone number as email.
+func TestWhatsAppPhoneRepair(t *testing.T) {
+	_, conn := newDatabase(t)
+	if err := goose.UpTo(conn, ".", 12); err != nil {
+		t.Fatal(err)
+	}
+	type contact struct{ email, phone string }
+	rows := []struct {
+		name          string
+		before, after contact
+	}{
+		{"saved wrongly", contact{email: "+8801700000001"}, contact{phone: "+8801700000001"}},
+		{"saved wrongly, number taken", contact{email: "+8801700000002"}, contact{email: "+8801700000002"}},
+		{"owner of the taken number", contact{phone: "+8801700000002"}, contact{phone: "+8801700000002"}},
+		{"real address", contact{email: "+8801700000003@example.com"}, contact{email: "+8801700000003@example.com"}},
+	}
+	for _, r := range rows {
+		if _, err := conn.Exec(`INSERT INTO app.users (id, display_name, email, phone_e164) VALUES ($1, $2, NULLIF($3, ''), NULLIF($4, ''))`,
+			uuid.New(), r.name, r.before.email, r.before.phone); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := goose.UpTo(conn, ".", 13); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		var got contact
+		if err := conn.QueryRow(`SELECT COALESCE(email::text, ''), COALESCE(phone_e164, '') FROM app.users WHERE display_name = $1`, r.name).
+			Scan(&got.email, &got.phone); err != nil {
+			t.Fatal(err)
+		}
+		if got != r.after {
+			t.Errorf("%s: %+v, want %+v", r.name, got, r.after)
+		}
+	}
+}
