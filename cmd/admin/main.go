@@ -2,7 +2,7 @@
 //
 //	go run ./cmd/admin create --email you@example.com --roles superadmin [--name "Your Name"]
 //	go run ./cmd/admin list
-//	go run ./cmd/admin reset-totp --email you@example.com
+//	go run ./cmd/admin reset --email you@example.com
 //
 // Later admins are created from the console, where role grants need a second admin's approval.
 package main
@@ -22,6 +22,8 @@ import (
 )
 
 var roles = []string{"support", "finance", "trust_safety", "catalog", "superadmin"}
+
+const next = "Within 7 days, open the admin console, choose \"First time here\" and enter this email address."
 
 func main() {
 	env, err := config.ReadEnv()
@@ -61,9 +63,9 @@ func main() {
 			fail(err)
 		}
 		audit(ctx, conn, "admin.bootstrap_create", id.String(), map[string]any{"roles": rs})
-		fmt.Printf("created admin %s (%s) roles=%s\nSign in to the admin console (admin-ui, http://localhost:1002 in local): email code, then enrol an authenticator app.\n", *email, id, strings.Join(rs, ","))
-	case "reset-totp":
-		tag, err := conn.Exec(ctx, `UPDATE app.admin_users SET totp_enc = NULL, totp_pending = NULL WHERE email = $1`, *email)
+		fmt.Printf("created admin %s (%s) roles=%s\n%s\n", *email, id, strings.Join(rs, ","), next)
+	case "reset":
+		tag, err := conn.Exec(ctx, `UPDATE app.admin_users SET password_hash = NULL, totp_enc = NULL, totp_pending = NULL, invited_until = now() + interval '7 days' WHERE email = $1`, *email)
 		if err != nil {
 			fail(err)
 		}
@@ -71,20 +73,20 @@ func main() {
 			fail(fmt.Errorf("no admin with that email"))
 		}
 		_, _ = conn.Exec(ctx, `UPDATE app.admin_sessions SET revoked_at = now() WHERE revoked_at IS NULL AND admin_user_id = (SELECT id FROM app.admin_users WHERE email = $1)`, *email)
-		audit(ctx, conn, "admin.bootstrap_reset_totp", *email, nil)
-		fmt.Println("authenticator reset; the next sign-in enrols a new one")
+		audit(ctx, conn, "admin.bootstrap_reset", *email, nil)
+		fmt.Println("password and authenticator cleared; signed out everywhere\n" + next)
 	case "list":
-		rows, err := conn.Query(ctx, `SELECT email::text, array_to_string(roles, ','), status, totp_enc IS NOT NULL FROM app.admin_users ORDER BY created_at`)
+		rows, err := conn.Query(ctx, `SELECT email::text, array_to_string(roles, ','), status, totp_enc IS NOT NULL, password_hash IS NOT NULL FROM app.admin_users ORDER BY created_at`)
 		if err != nil {
 			fail(err)
 		}
 		for rows.Next() {
 			var e, r, st string
-			var enrolled bool
-			if err := rows.Scan(&e, &r, &st, &enrolled); err != nil {
+			var enrolled, pw bool
+			if err := rows.Scan(&e, &r, &st, &enrolled, &pw); err != nil {
 				fail(err)
 			}
-			fmt.Printf("%-36s %-28s %-8s totp=%v\n", e, r, st, enrolled)
+			fmt.Printf("%-36s %-28s %-8s password=%-5v authenticator=%v\n", e, r, st, pw, enrolled)
 		}
 	default:
 		usage()
@@ -104,7 +106,7 @@ func audit(ctx context.Context, conn *pgx.Conn, action, target string, meta map[
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: admin create --email E --roles r1,r2 [--name N] | admin list | admin reset-totp --email E")
+	fmt.Fprintln(os.Stderr, "usage: admin create --email E --roles r1,r2 [--name N] | admin list | admin reset --email E")
 	os.Exit(2)
 }
 

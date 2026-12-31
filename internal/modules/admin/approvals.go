@@ -21,6 +21,8 @@ type action struct {
 	// idem (approval:{id} or a request-scoped key) so a retried execution is a no-op.
 	Exec   func(ctx context.Context, a *Actor, payload json.RawMessage, idem string) (any, error)
 	Target func(payload json.RawMessage) (string, string)
+	// After runs once the change is saved, for what a rollback couldn't undo (an email). It returns the result.
+	After func(ctx context.Context, out any) any
 	// Secret lists payload fields kept out of the audit log (e.g. a sealed API key): the audit row
 	// records that the field was set, never its value.
 	Secret []string
@@ -79,7 +81,14 @@ func (s *Service) submit(c *gin.Context, a *Actor, name string, payload any, rea
 		return nil, err
 	}
 	s.cat.Invalidate()
-	return gin.H{"status": "executed", "result": out}, nil
+	return gin.H{"status": "executed", "result": act.after(ctx, out)}, nil
+}
+
+func (act action) after(ctx context.Context, out any) any {
+	if act.After == nil {
+		return out
+	}
+	return act.After(ctx, out)
 }
 
 // redact replaces the named top-level fields of an action payload for the audit log.
@@ -193,6 +202,7 @@ func (s *Service) canDecide(a *Actor, p approvalRow) error {
 // effect share a transaction, and effects are keyed by approval:{id}.
 func (s *Service) execute(ctx context.Context, a *Actor, id uuid.UUID) (any, error) {
 	var out any
+	var act action
 	err := s.db.WithTx(ctx, func(ctx context.Context) error {
 		p, err := one[approvalRow](ctx, s.db, approvalSelect+` WHERE p.id = ? FOR UPDATE OF p`, id)
 		if err != nil {
@@ -208,7 +218,7 @@ func (s *Service) execute(ctx context.Context, a *Actor, id uuid.UUID) (any, err
 		if !intact {
 			return apperr.New(apperr.ConflictState, "Approval payload does not match its hash")
 		}
-		act := s.actions[p.Action]
+		act = s.actions[p.Action]
 		if out, err = act.Exec(ctx, a, p.Payload, "approval:"+id.String()); err != nil {
 			return err
 		}
@@ -231,7 +241,7 @@ func (s *Service) execute(ctx context.Context, a *Actor, id uuid.UUID) (any, err
 		return gin.H{"status": "failed", "error": msg}, nil
 	}
 	s.cat.Invalidate()
-	return gin.H{"status": "executed", "result": out}, nil
+	return gin.H{"status": "executed", "result": act.after(ctx, out)}, nil
 }
 
 func (s *Service) retry(c *gin.Context, a *Actor) (any, error) {

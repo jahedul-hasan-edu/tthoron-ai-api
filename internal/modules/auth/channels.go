@@ -102,6 +102,8 @@ func codeName(p Purpose) string {
 		return "sign-up"
 	case PurposeReset:
 		return "password reset"
+	case PurposeAdmin:
+		return "admin console"
 	}
 	if strings.HasPrefix(string(p), "contact:") {
 		return "confirmation"

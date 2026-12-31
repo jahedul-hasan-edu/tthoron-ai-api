@@ -782,18 +782,20 @@ func (s *Service) admins(c *gin.Context, _ *Actor) (any, error) {
 		DisplayName  string          `json:"display_name"`
 		Roles        json.RawMessage `json:"roles"`
 		Status       string          `json:"status"`
-		TotpEnrolled bool            `json:"totp_enrolled"`
+		SignIn       string          `json:"sign_in"`
 		LastLoginAt  *time.Time      `json:"last_login_at"`
 		CreatedAt    time.Time       `json:"created_at"`
 		Sessions     int64           `json:"active_sessions"`
 	}
 	return runList[row](c, s.db, listing{from: `SELECT a.id, a.email::text AS email, a.display_name, to_jsonb(a.roles) AS roles,
-		array_to_string(a.roles, ',') AS roles_text, a.status, a.totp_enc IS NOT NULL AS totp_enrolled, a.last_login_at, a.created_at,
+		array_to_string(a.roles, ',') AS roles_text, a.status, a.last_login_at, a.created_at,
+		CASE WHEN a.totp_enc IS NULL AND a.invited_until > now() THEN 'invited' WHEN a.totp_enc IS NULL THEN 'invitation_expired'
+			WHEN a.password_hash IS NULL THEN 'no_password' ELSE 'ready' END AS sign_in,
 		(SELECT count(*) FROM app.admin_sessions x WHERE x.admin_user_id = a.id AND x.revoked_at IS NULL AND x.expires_at > now()
 			AND x.last_seen_at > now() - interval '30 minutes') AS sessions
 		FROM app.admin_users a`, sort: "created_at", asc: true, cols: []col{
 		txt("email").searchable(), txt("display_name").searchable(), txt("roles").as("roles_text").noSort(), txt("status"),
-		boo("totp_enrolled"), tim("last_login_at").nullable(), tim("created_at"), num("active_sessions").as("sessions"),
+		txt("sign_in"), tim("last_login_at").nullable(), tim("created_at"), num("active_sessions").as("sessions"),
 	}})
 }
 

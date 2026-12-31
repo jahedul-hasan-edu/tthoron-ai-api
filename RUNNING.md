@@ -79,7 +79,7 @@ unset and set `APP_CONFIG_SSM_PARAMETER` to the parameter's name. It is read onc
 | `auth.jwt_previous_public_keys` | no | Array of public keys whose access tokens are still accepted after `auth.jwt_ed25519_seed` changes. To change the seed without signing anyone out, paste both fields from `go run ./cmd/keygen rotate`; empty the list again after 15 minutes. On AWS, release a version that knows this field before storing it |
 | `auth.google_client_ids` | no | Google sign-in: OAuth client IDs whose tokens are accepted, the web client's first. From Google Cloud Console → Google Auth Platform → Clients. Empty = off |
 | `auth.facebook_app_id`, `auth.facebook_app_secret` | no | Facebook sign-in, from Meta for Developers → your app → App settings → Basic. Both or neither |
-| `admin.jwt_ed25519_seed`, `admin.totp_key` | yes | From `go run ./cmd/keygen`. Separate admin key ring; `totp_key` encrypts authenticator secrets, so rotating it forces every admin to re-enrol |
+| `admin.jwt_ed25519_seed`, `admin.totp_key` | yes | From `go run ./cmd/keygen`. Separate admin key ring; `totp_key` encrypts authenticator secrets, so rotating it means running `cmd/admin reset` for every admin |
 | `providers.keys_key` | no | From `go run ./cmd/keygen`. AES-256 key that encrypts provider API keys entered in the admin console (stored as ciphertext in `app.providers.api_key_enc`, never returned by the API). Empty = saving a key is refused, so no provider can be used (local runs fall back to the fake provider). Rotating it makes stored keys unreadable: re-enter them |
 | `admin.allowed_cidrs` | prod | Array of networks allowed to reach the admin API (VPN / office). Required outside local/dev |
 | `admin.console_origins` | no | Origins allowed to call the admin API from a browser (CORS). Empty = `http://localhost:1002` in local/dev, none elsewhere |
@@ -123,12 +123,14 @@ no self-signup; create the first admin from the command line:
 ```powershell
 go run ./cmd/admin create --email you@example.com --roles superadmin --name "Your Name"
 go run ./cmd/admin list
-go run ./cmd/admin reset-totp --email you@example.com   # lost authenticator
+go run ./cmd/admin reset --email you@example.com   # lost authenticator: set up sign-in again
 ```
 
-Sign in at `http://localhost:1002`: the email code (shown on screen in local), then scan the
-QR code with an authenticator app. Add a second admin from the console's **Admins** page; that
-needs another admin's approval, so for the very first pair create both with the CLI.
+Then open `http://localhost:1002/setup` within 7 days: enter the email code (shown on screen in local),
+scan the QR code with an authenticator app and choose a password. After that, sign in with the password
+and the authenticator. Invite a second admin from the console's **Admins** page; that needs another
+admin's approval, so for the very first pair create both with the CLI. Invitations link to the first
+address in `admin.console_origins`.
 
 ### Models, providers and system prompts (Catalog page)
 

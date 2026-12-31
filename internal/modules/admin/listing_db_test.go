@@ -36,7 +36,7 @@ func TestListingsAgainstDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := New(cfg, d, redisx.NewMemory(), nil, nil, nil, nil, slog.New(slog.DiscardHandler))
+	s := New(cfg, d, redisx.NewMemory(), nil, nil, nil, nil, nil, slog.New(slog.DiscardHandler))
 	actor := &Actor{Roles: []string{"superadmin"}}
 
 	call := func(h func(*gin.Context, *Actor) (any, error), path string, params map[string]string, q url.Values) (map[string]any, error) {

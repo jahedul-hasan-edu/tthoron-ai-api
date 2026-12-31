@@ -142,6 +142,26 @@ func normalize(channel, dest string) (string, error) {
 	return "", apperr.New(apperr.Validation, "channel must be email, sms or whatsapp")
 }
 
+// LimitCodes counts one code for a destination and an IP address, and refuses it if there were too many. SendOTP
+// does this itself; call it when no code is sent but the answer mustn't tell.
+func (s *Service) LimitCodes(ctx context.Context, ip, dest string) error {
+	for _, lim := range []struct {
+		key string
+		n   int
+		w   time.Duration
+	}{{"otp:dest:" + dest, 3, 10 * time.Minute}, {"otp:ip:" + ip, 20, time.Hour}} {
+		ok, ttl, err := s.rdb.Allow(ctx, lim.key, lim.n, lim.w)
+		if err != nil {
+			return apperr.Wrap(err, "rate limit")
+		}
+		if !ok {
+			return apperr.New(apperr.RateLimited, "Too many codes requested. Try again later.",
+				map[string]any{"retry_after_s": int(ttl.Seconds())})
+		}
+	}
+	return nil
+}
+
 func (s *Service) SendOTP(ctx context.Context, ip string, req SendReq) (SendResp, error) {
 	dest, err := normalize(req.Channel, req.Destination)
 	if err != nil {
@@ -151,19 +171,8 @@ func (s *Service) SendOTP(ctx context.Context, ip string, req SendReq) (SendResp
 		return SendResp{}, apperr.New(apperr.Validation, channelLabel(req.Channel)+" sign-in isn't available right now. "+s.tryOther(req.Channel),
 			map[string]any{"alternatives": s.alternatives(req.Channel)})
 	}
-	for _, lim := range []struct {
-		key string
-		n   int
-		w   time.Duration
-	}{{"otp:dest:" + dest, 3, 10 * time.Minute}, {"otp:ip:" + ip, 20, time.Hour}} {
-		ok, ttl, err := s.rdb.Allow(ctx, lim.key, lim.n, lim.w)
-		if err != nil {
-			return SendResp{}, apperr.Wrap(err, "rate limit")
-		}
-		if !ok {
-			return SendResp{}, apperr.New(apperr.RateLimited, "Too many codes requested. Try again later.",
-				map[string]any{"retry_after_s": int(ttl.Seconds())})
-		}
+	if err := s.LimitCodes(ctx, ip, dest); err != nil {
+		return SendResp{}, err
 	}
 	if req.Channel != "email" && !s.cfg.IsLocal() {
 		// Global daily cap on paid phone messages: bounds the bill if the per-number/IP limits are farmed.

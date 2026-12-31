@@ -148,6 +148,7 @@ func exercise(t *testing.T, mode config.PoolerMode) (log []string) {
 	write("POST", "/admins", map[string]any{"email": "third@example.com", "display_name": "Third", "roles": []string{"support", "finance"}})
 	third := id(`SELECT id::text FROM app.admin_users WHERE email = 'third@example.com'`)
 	write("POST", "/admins/"+third+"/roles", map[string]any{"roles": []string{"catalog"}})
+	write("POST", "/admins/"+third+"/invite", nil)
 	write("POST", "/admins/"+third+"/disable", nil)
 	write("POST", "/users/"+userID+"/sessions/revoke", nil)
 
@@ -181,19 +182,27 @@ func exercise(t *testing.T, mode config.PoolerMode) (log []string) {
 	return log
 }
 
-// adminSignIn does the email code, enrols an authenticator and returns the admin's access token.
+const adminPassword = "a-long-console-password"
+
+// authenticator returns what an authenticator app with this secret shows now.
+func authenticator(t *testing.T, secret string) string {
+	t.Helper()
+	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := hmac.New(sha1.New, key)
+	_ = binary.Write(h, binary.BigEndian, uint64(time.Now().Unix()/30))
+	sum := h.Sum(nil)
+	off := sum[len(sum)-1] & 0xf
+	return fmt.Sprintf("%06d", (binary.BigEndian.Uint32(sum[off:])&0x7fffffff)%1_000_000)
+}
+
+// adminSignIn sets up a new admin: the email code, an authenticator and a password. It returns their access token.
 func adminSignIn(t *testing.T, console instance, email string) string {
 	t.Helper()
 	ch := console.call(t, "POST", "/admin/v1/auth/otp/send", "", map[string]any{"email": email}, http.StatusOK)
 	mfa := console.call(t, "POST", "/admin/v1/auth/otp/verify", "", map[string]any{"challenge_id": ch["challenge_id"], "code": ch["dev_code"]}, http.StatusOK)
-	secret, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(mfa["secret"].(string))
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := hmac.New(sha1.New, secret)
-	_ = binary.Write(h, binary.BigEndian, uint64(time.Now().Unix()/30))
-	sum := h.Sum(nil)
-	off := sum[len(sum)-1] & 0xf
-	code := fmt.Sprintf("%06d", (binary.BigEndian.Uint32(sum[off:])&0x7fffffff)%1_000_000)
-	return console.call(t, "POST", "/admin/v1/auth/totp/verify", "", map[string]any{"mfa_token": mfa["mfa_token"], "code": code}, http.StatusOK)["access_token"].(string)
+	code := authenticator(t, mfa["secret"].(string))
+	return console.call(t, "POST", "/admin/v1/auth/totp/verify", "", map[string]any{"mfa_token": mfa["mfa_token"], "code": code, "password": adminPassword}, http.StatusOK)["access_token"].(string)
 }

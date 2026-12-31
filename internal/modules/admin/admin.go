@@ -27,6 +27,7 @@ import (
 	"tthoron/backend/internal/pkg/secretbox"
 	"tthoron/backend/internal/platform/db"
 	"tthoron/backend/internal/platform/httpx"
+	"tthoron/backend/internal/platform/mailer"
 	"tthoron/backend/internal/platform/redisx"
 )
 
@@ -35,6 +36,7 @@ type Service struct {
 	db      *db.DB
 	rdb     redisx.Store
 	auth    *auth.Service
+	mail    mailer.Mailer // nil = email isn't set up
 	cat     *catalog.Service
 	crd     *credit.Service
 	sub     *subscription.Service
@@ -44,8 +46,8 @@ type Service struct {
 	keys    *secretbox.Box // seals provider API keys before they enter a payload; nil = PROVIDER_KEYS_KEY unset
 }
 
-func New(cfg config.Config, d *db.DB, r redisx.Store, au *auth.Service, cat *catalog.Service, crd *credit.Service, sub *subscription.Service, log *slog.Logger) *Service {
-	s := &Service{cfg: cfg, db: d, rdb: r, auth: au, cat: cat, crd: crd, sub: sub, log: log}
+func New(cfg config.Config, d *db.DB, r redisx.Store, au *auth.Service, mail mailer.Mailer, cat *catalog.Service, crd *credit.Service, sub *subscription.Service, log *slog.Logger) *Service {
+	s := &Service{cfg: cfg, db: d, rdb: r, auth: au, mail: mail, cat: cat, crd: crd, sub: sub, log: log}
 	if cfg.Admin.Priv != nil { // may be unset when only the public API is served
 		s.pub = cfg.Admin.Priv.Public().(ed25519.PublicKey)
 	}
@@ -61,6 +63,8 @@ type Actor struct {
 	Email string
 	Roles []string
 	IP    string
+
+	IdleLeft time.Duration // until the session ends unless the admin does something
 }
 
 const actorKey = "admin.actor"
@@ -150,7 +154,7 @@ func (s *Service) middleware() gin.HandlerFunc {
 			httpx.Fail(c, apperr.New(apperr.AuthInvalid, "missing bearer token"))
 			return
 		}
-		a, err := s.verify(c.Request.Context(), tok, c.ClientIP())
+		a, err := s.verify(c.Request.Context(), tok, c.ClientIP(), c.GetHeader("X-Background") == "1")
 		if err != nil {
 			httpx.Fail(c, err)
 			return

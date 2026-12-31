@@ -7,9 +7,13 @@ info:
 
     **Units.** `*_mc` is millicredits (1,000 = 1 credit). `*_poisha` is Bangladeshi poisha (100 = ৳1).
 
-    **Signing in here.** `POST /admin/v1/auth/otp/send`, then `/auth/otp/verify`, then `/auth/totp/verify`
-    with the authenticator code. Paste `access_token` into **Authorize**. Sessions end after 30 minutes
-    idle or 8 hours, and are pinned to the IP address that signed in.
+    **Signing in here.** `POST /admin/v1/auth/login`, then `/auth/totp/verify` with the authenticator code.
+    The first time, or to reset a forgotten password: `/auth/otp/send`, `/auth/otp/verify`, then
+    `/auth/totp/verify` with the new `password` too. Paste `access_token` into **Authorize**.
+
+    **Sessions** end after 30 minutes idle or 8 hours, and are pinned to the IP address that signed in.
+    Requests that the console makes by itself, such as polling, send `X-Background: 1` so that they don't
+    count as activity.
 
     **Permissions.** `x-permission` on each operation is what the signed-in admin's role must grant.
 
@@ -51,11 +55,42 @@ paths:
           description: Up
           content: { application/json: { schema: { type: object, required: [ok], properties: { ok: { type: boolean } } } } }
 
+  /admin/v1/auth/login:
+    post:
+      tags: [Sign-in]
+      operationId: adminLogin
+      summary: "Sign in: check the password"
+      description: |
+        A wrong password, an unknown admin and one who hasn't set up their sign-in get the same answer
+        (`auth.password_invalid`). At most 10 attempts per admin per 15 minutes.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              additionalProperties: false
+              properties: { email: { type: string, format: email }, password: { type: string, format: password } }
+      responses:
+        "200":
+          description: Continue with the authenticator
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [mfa_token, expires_in]
+                properties:
+                  mfa_token: { type: string }
+                  expires_in: { type: integer }
+        default: { $ref: "#/components/responses/Error" }
   /admin/v1/auth/otp/send:
     post:
       tags: [Sign-in]
       operationId: sendAdminOtp
-      summary: "1. Email a sign-in code"
+      summary: "First sign-in or forgotten password: email a code"
+      description: An admin without an authenticator gets a code only while their invitation is valid (7 days).
       security: []
       requestBody:
         required: true
@@ -79,7 +114,7 @@ paths:
     post:
       tags: [Sign-in]
       operationId: verifyAdminOtp
-      summary: "2. Check the email code"
+      summary: "First sign-in or forgotten password: check the emailed code"
       security: []
       requestBody:
         required: true
@@ -109,7 +144,10 @@ paths:
     post:
       tags: [Sign-in]
       operationId: verifyAdminTotp
-      summary: "3. Check the authenticator code and open a session"
+      summary: Check the authenticator code and open a session
+      description: |
+        After an emailed code, `password` is required and becomes the admin's password; their other sessions
+        end. After a password it is ignored.
       security: []
       requestBody:
         required: true
@@ -119,7 +157,10 @@ paths:
               type: object
               required: [mfa_token, code]
               additionalProperties: false
-              properties: { mfa_token: { type: string }, code: { type: string } }
+              properties:
+                mfa_token: { type: string }
+                code: { type: string }
+                password: { type: string, format: password, minLength: 8, maxLength: 128 }
       responses:
         "200":
           description: Signed in
@@ -132,6 +173,26 @@ paths:
                   access_token: { type: string }
                   expires_at: { type: string, format: date-time }
                   idle_timeout_s: { type: integer }
+        default: { $ref: "#/components/responses/Error" }
+  /admin/v1/auth/password/change:
+    post:
+      tags: [Sign-in]
+      operationId: changeAdminPassword
+      summary: Change your own password and end your other sessions
+      x-permission: self
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, password]
+              additionalProperties: false
+              properties:
+                current_password: { type: string, format: password }
+                password: { type: string, format: password, minLength: 8, maxLength: 128 }
+      responses:
+        "200": { description: Changed, content: { application/json: { schema: { type: object, properties: { ok: { type: boolean } } } } } }
         default: { $ref: "#/components/responses/Error" }
   /admin/v1/auth/logout:
     post:
@@ -162,6 +223,7 @@ paths:
                   permissions: { type: [array, "null"], items: { type: string } }
                   env: { type: string }
                   idle_timeout_s: { type: integer }
+                  idle_left_s: { type: integer, description: "Seconds until the session ends for being idle. Ask with `X-Background: 1`, or asking counts as activity." }
         default: { $ref: "#/components/responses/Error" }
 
   /admin/v1/overview:
@@ -1512,7 +1574,7 @@ paths:
       tags: [Admins]
       operationId: listAdmins
       summary: Admins
-      description: "Columns: `email`, `display_name`, `roles` (filter only), `status`, `totp_enrolled`, `last_login_at`, `created_at`, `active_sessions`."
+      description: "Columns: `email`, `display_name`, `roles` (filter only), `status`, `sign_in` (ready, no_password, invited, invitation_expired), `last_login_at`, `created_at`, `active_sessions`."
       x-permission: admins:manage
       parameters:
         - { $ref: "#/components/parameters/Sort" }
@@ -1527,7 +1589,10 @@ paths:
     post:
       tags: [Admins]
       operationId: createAdmin
-      summary: Add an admin (needs approval)
+      summary: Invite an admin (needs approval)
+      description: |
+        Once approved, the admin is emailed how to set up their sign-in, within 7 days. The approval's `result`
+        has `admin_id`, `email_sent` and `setup_url`, which holds no secret and can be passed on by hand.
       x-permission: admins:manage
       requestBody:
         required: true
@@ -1592,11 +1657,14 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Executed" }
         default: { $ref: "#/components/responses/Error" }
-  /admin/v1/admins/{id}/reset-totp:
+  /admin/v1/admins/{id}/invite:
     post:
       tags: [Admins]
-      operationId: resetAdminTotp
-      summary: Reset the authenticator and sign out
+      operationId: inviteAdmin
+      summary: Invite again
+      description: |
+        For a lost authenticator, or an invitation that ran out. Clears the admin's password and authenticator,
+        signs them out and emails a new invitation. `result` is as for adding an admin.
       x-permission: admins:manage
       parameters: [{ $ref: "#/components/parameters/Id" }]
       requestBody: { $ref: "#/components/requestBodies/Reason" }

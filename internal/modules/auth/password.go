@@ -292,7 +292,7 @@ func (s *Service) notifyPassword(ctx context.Context, u account) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := s.ch.Mail.Send(ctx, mailer.PasswordChangedMessage(*u.Email, uuid.NewString())); err != nil {
+	if err := s.ch.Mail.Send(ctx, mailer.PasswordChangedMessage(*u.Email, "account", uuid.NewString())); err != nil {
 		s.log.Error("password notice failed", "user_id", u.ID, "err", err)
 	}
 }

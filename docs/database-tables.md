@@ -1,6 +1,6 @@
 # Database tables
 
-The system has 37 tables, all in the `app` schema (as of migration 0015). This page says what each one is for.
+The system has 37 tables, all in the `app` schema (as of migration 0016). This page says what each one is for.
 In Supabase's Table Editor, choose `app` in the schema list to see them.
 
 **Units:** money is in poisha (100 poisha = ৳1). Credits are in millicredits, `_mc` (1,000 = 1 credit).
@@ -68,7 +68,7 @@ In Supabase's Table Editor, choose `app` in the schema list to see them.
 
 | Table | Business purpose |
 |---|---|
-| `admin_users` | Staff who can use the console, with their roles (support, finance, trust and safety, catalog, superadmin). |
+| `admin_users` | Staff who can use the console: their roles (support, finance, trust and safety, catalog, superadmin), password hash, authenticator, and how long their invitation lasts. |
 | `admin_sessions` | Which staff members are signed in, and from where. |
 | `admin_approvals` | Sensitive actions that a second admin must approve. Nobody can approve their own request. |
 | `audit_logs` | A permanent record of who did what in the console. Entries can't be changed or deleted. |

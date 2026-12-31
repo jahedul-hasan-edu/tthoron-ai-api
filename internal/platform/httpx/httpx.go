@@ -99,7 +99,7 @@ func cors(origins []string) gin.HandlerFunc {
 			h.Set("Access-Control-Allow-Origin", o)
 			h.Set("Vary", "Origin")
 			h.Set("Access-Control-Allow-Credentials", "true")
-			h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, X-Request-Id, X-Device-Id, X-App-Version, Last-Event-ID")
+			h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, X-Request-Id, X-Device-Id, X-App-Version, X-Background, Last-Event-ID")
 			h.Set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
 			h.Set("Access-Control-Expose-Headers", "X-Request-Id, Retry-After")
 			h.Set("Access-Control-Max-Age", "600")

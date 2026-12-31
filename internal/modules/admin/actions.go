@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"tthoron/backend/internal/modules/auth"
 	"tthoron/backend/internal/modules/catalog"
 	"tthoron/backend/internal/pkg/apperr"
 	"tthoron/backend/internal/pkg/ids"
@@ -471,22 +472,23 @@ func (s *Service) registry() map[string]action {
 		}
 		return p.AdminID.String()
 	})
-	m["admins.create"] = action{Perm: PermAdminsManage, Needs: always, Target: adminTarget,
+	m["admins.create"] = action{Perm: PermAdminsManage, Needs: always, Target: adminTarget, After: s.invite,
 		Exec: func(ctx context.Context, _ *Actor, raw json.RawMessage, _ string) (any, error) {
 			p, err := dec[AdminP](raw)
 			if err != nil {
 				return nil, err
 			}
-			if !strings.Contains(p.Email, "@") || !validRoles(p.Roles) {
+			email, err := auth.Normalize("email", p.Email)
+			if err != nil || !validRoles(p.Roles) {
 				return nil, apperr.New(apperr.Validation, "a valid email and at least one known role are required")
 			}
 			id := ids.New()
 			err = s.db.Conn(ctx).Exec(`INSERT INTO app.admin_users (id, email, display_name, roles) VALUES (?, ?, ?, ?)`,
-				id, strings.ToLower(p.Email), p.DisplayName, "{"+strings.Join(p.Roles, ",")+"}").Error
+				id, email, p.DisplayName, "{"+strings.Join(p.Roles, ",")+"}").Error
 			if err != nil && strings.Contains(err.Error(), "admin_users_email_key") {
 				return nil, apperr.New(apperr.Conflict, "An admin with this email already exists")
 			}
-			return map[string]any{"admin_id": id}, err
+			return invitation{AdminID: id}, err
 		}}
 	m["admins.roles"] = action{Perm: PermAdminsManage, Needs: always, Target: adminTarget,
 		Exec: func(ctx context.Context, _ *Actor, raw json.RawMessage, _ string) (any, error) {
@@ -512,7 +514,7 @@ func (s *Service) registry() map[string]action {
 				return nil, err
 			}
 			if revoke {
-				return nil, s.db.Conn(ctx).Exec(`UPDATE app.admin_sessions SET revoked_at = now() WHERE admin_user_id = ? AND revoked_at IS NULL`, p.AdminID).Error
+				return nil, s.endSessions(ctx, p.AdminID, uuid.Nil)
 			}
 			return nil, nil
 		}
@@ -521,8 +523,17 @@ func (s *Service) registry() map[string]action {
 		Exec: setAdmin(`UPDATE app.admin_users SET status = 'disabled' WHERE id = ?`, true)}
 	m["admins.enable"] = action{Perm: PermAdminsManage, Target: adminTarget,
 		Exec: setAdmin(`UPDATE app.admin_users SET status = 'active' WHERE id = ?`, false)}
-	m["admins.reset_totp"] = action{Perm: PermAdminsManage, Target: adminTarget,
-		Exec: setAdmin(`UPDATE app.admin_users SET totp_enc = NULL, totp_pending = NULL WHERE id = ?`, true)}
+	// Invites an admin again: for a lost authenticator, or an invitation that ran out.
+	reset := setAdmin(`UPDATE app.admin_users SET password_hash = NULL, totp_enc = NULL, totp_pending = NULL, invited_until = now() + interval '7 days'
+		WHERE id = ? AND status = 'active'`, true)
+	m["admins.invite"] = action{Perm: PermAdminsManage, Target: adminTarget, After: s.invite,
+		Exec: func(ctx context.Context, a *Actor, raw json.RawMessage, idem string) (any, error) {
+			if _, err := reset(ctx, a, raw, idem); err != nil {
+				return nil, err
+			}
+			p, err := dec[AdminP](raw)
+			return invitation{AdminID: p.AdminID}, err
+		}}
 	return m
 }
 

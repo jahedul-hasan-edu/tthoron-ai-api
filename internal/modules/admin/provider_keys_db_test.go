@@ -31,7 +31,7 @@ func TestProviderKeyAgainstDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := New(cfg, d, redisx.NewMemory(), nil, nil, nil, nil, slog.New(slog.DiscardHandler))
+	s := New(cfg, d, redisx.NewMemory(), nil, nil, nil, nil, nil, slog.New(slog.DiscardHandler))
 	upsert := s.actions["providers.upsert"]
 	const id = "zz-keytest"
 	rollback := errors.New("rollback")

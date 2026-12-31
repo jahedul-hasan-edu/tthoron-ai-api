@@ -54,8 +54,9 @@ func (s *Service) routes(r router) {
 	// Self
 	r.h(http.MethodGet, "/me", PermSelf, func(c *gin.Context, a *Actor) (any, error) {
 		return gin.H{"id": a.ID, "email": a.Email, "roles": a.Roles, "permissions": PermsFor(a.Roles),
-			"env": s.cfg.Env, "idle_timeout_s": int(sessionIdle.Seconds())}, nil
+			"env": s.cfg.Env, "idle_timeout_s": int(sessionIdle.Seconds()), "idle_left_s": int(a.IdleLeft.Seconds())}, nil
 	})
+	r.h(http.MethodPost, "/auth/password/change", PermSelf, s.changePassword)
 	r.h(http.MethodPost, "/auth/logout", PermSelf, func(c *gin.Context, a *Actor) (any, error) {
 		err := s.db.Conn(c.Request.Context()).Exec(`UPDATE app.admin_sessions SET revoked_at = now() WHERE id = ?`, a.SID).Error
 		_ = s.audit(c.Request.Context(), a, "admin.logout", "admin", a.ID.String(), nil)
@@ -234,5 +235,5 @@ func (s *Service) routes(r router) {
 	mutate(r, http.MethodPost, "/admins/:id/roles", "admins.roles", adminID)
 	mutate(r, http.MethodPost, "/admins/:id/disable", "admins.disable", adminID)
 	mutate(r, http.MethodPost, "/admins/:id/enable", "admins.enable", adminID)
-	mutate(r, http.MethodPost, "/admins/:id/reset-totp", "admins.reset_totp", adminID)
+	mutate(r, http.MethodPost, "/admins/:id/invite", "admins.invite", adminID)
 }

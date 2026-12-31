@@ -22,7 +22,7 @@ func testService(t *testing.T) *Service {
 	var cfg config.Config
 	cfg.Admin.Priv = ed25519.NewKeyFromSeed(make([]byte, 32))
 	cfg.Admin.TOTPKey = make([]byte, 32)
-	return New(cfg, nil, redisx.NewMemory(), nil, nil, nil, nil, slog.New(slog.DiscardHandler))
+	return New(cfg, nil, redisx.NewMemory(), nil, nil, nil, nil, nil, slog.New(slog.DiscardHandler))
 }
 
 // Every admin route declares a permission, and the engine boots (h panics otherwise).

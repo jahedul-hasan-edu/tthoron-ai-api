@@ -140,7 +140,7 @@ func wire(cfg config.Config, log *slog.Logger, d *db.DB, r redisx.Store) *App {
 	}
 	ch.Register(authed)
 	use.Register(authed)
-	adm := admin.New(cfg, d, r, au, cat, crd, sub, log)
+	adm := admin.New(cfg, d, r, au, chans.Mail, cat, crd, sub, log)
 	v1.GET("/config", httpx.Handle(func(c *gin.Context) (any, error) { return adm.PublicConfig(c.Request.Context()) }))
 	if cfg.IsLocal() {
 		api.Docs(engine, api.Public)
