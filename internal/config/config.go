@@ -55,10 +55,18 @@ type Config struct {
 	StateStore string
 
 	JWT struct {
-		KID  string
-		Priv ed25519.PrivateKey
+		KID          string
+		Priv         ed25519.PrivateKey
+		PreviousPubs []ed25519.PublicKey // keys replaced recently: their access tokens still verify
 	}
 	OTPPepper []byte
+
+	// Social is sign-in with Google and Facebook. Each is on only when configured.
+	Social struct {
+		GoogleClientIDs   []string // tokens issued to any of these are accepted; the first is the web app's
+		FacebookAppID     string
+		FacebookAppSecret string
+	}
 
 	TrustedProxies []string // TRUSTED_PROXIES: only these may set X-Forwarded-For; empty = use the peer address
 	Admin          struct {
@@ -119,7 +127,12 @@ type Env struct {
 
 	JWTKID    string `env:"JWT_ACTIVE_KID" cfg:"auth.jwt_kid" default:"k1"`
 	JWTSeed   string `env:"JWT_ED25519_SEED" cfg:"auth.jwt_ed25519_seed"`
+	JWTPrev   string `env:"JWT_PREVIOUS_PUBLIC_KEYS" cfg:"auth.jwt_previous_public_keys"` // still accepted after the seed changes
 	OTPPepper string `env:"OTP_PEPPER" cfg:"auth.otp_pepper"`
+
+	GoogleClientIDs   string `env:"GOOGLE_CLIENT_IDS" cfg:"auth.google_client_ids"` // the web app's first
+	FacebookAppID     string `env:"FACEBOOK_APP_ID" cfg:"auth.facebook_app_id"`
+	FacebookAppSecret string `env:"FACEBOOK_APP_SECRET" cfg:"auth.facebook_app_secret"`
 
 	TrustedProxies     string `env:"TRUSTED_PROXIES" cfg:"app.trusted_proxies"`
 	AdminAddr          string `env:"ADMIN_ADDR" cfg:"admin.addr"` // empty = the same port as the API
@@ -317,7 +330,17 @@ func Load() (Config, error) {
 	if c.JWT.Priv, err = edSeed("auth.jwt_ed25519_seed", e.JWTSeed); err != nil {
 		return c, err
 	}
+	for _, v := range split(e.JWTPrev) {
+		k, err := key32("auth.jwt_previous_public_keys", v)
+		if err != nil {
+			return c, err
+		}
+		c.JWT.PreviousPubs = append(c.JWT.PreviousPubs, k)
+	}
 	c.OTPPepper = []byte(e.OTPPepper)
+	c.Social.GoogleClientIDs = split(e.GoogleClientIDs)
+	c.Social.FacebookAppID = strings.TrimSpace(e.FacebookAppID)
+	c.Social.FacebookAppSecret = strings.TrimSpace(e.FacebookAppSecret)
 
 	c.Admin.Addr = e.AdminAddr
 	if c.Admin.Priv, err = edSeed("admin.jwt_ed25519_seed", e.AdminJWTSeed); err != nil {
@@ -404,6 +427,14 @@ func (c Config) validate() error {
 	}
 	if len(c.OTPPepper) < 16 {
 		errs = append(errs, "auth.otp_pepper must be ≥16 bytes")
+	}
+	for _, id := range c.Social.GoogleClientIDs {
+		if !strings.HasSuffix(id, ".apps.googleusercontent.com") {
+			errs = append(errs, fmt.Sprintf("auth.google_client_ids: %q is not a client ID (it ends in .apps.googleusercontent.com)", id))
+		}
+	}
+	if (c.Social.FacebookAppID == "") != (c.Social.FacebookAppSecret == "") {
+		errs = append(errs, "Facebook sign-in needs both auth.facebook_app_id and auth.facebook_app_secret")
 	}
 	switch c.Serve {
 	case ServeAll, ServeAPI, ServeAdmin:

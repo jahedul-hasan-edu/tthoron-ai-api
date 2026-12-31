@@ -1,6 +1,6 @@
 # Database tables
 
-The system has 35 tables, all in the `app` schema (as of migration 0012). This page says what each one is for.
+The system has 37 tables, all in the `app` schema (as of migration 0015). This page says what each one is for.
 In Supabase's Table Editor, choose `app` in the schema list to see them.
 
 **Units:** money is in poisha (100 poisha = ৳1). Credits are in millicredits, `_mc` (1,000 = 1 credit).
@@ -13,11 +13,13 @@ In Supabase's Table Editor, choose `app` in the schema list to see them.
 4. The AI model replies. The real cost is taken from the wallet, and the rest of the hold is released.
 5. The **ledger** records every credit movement, and **usage events** record what was used and what it cost us.
 
-## Users and sign-in (5)
+## Users and sign-in (7)
 
 | Table | Business purpose |
 |---|---|
 | `users` | Every customer: name, email or phone, language, and account status (active, restricted, suspended, deleted). |
+| `user_passwords` | The password of each user who has set one, stored only as a one-way hash. Users who sign in with codes have no row. |
+| `user_identities` | The Google and Facebook accounts that sign in to a user, by the ID that Google or Facebook gives them. |
 | `sessions` | Who is signed in and where. Lets a sign-in be renewed, expire or be revoked. |
 | `devices` | A user's registered Android and iOS devices, for push notifications. |
 | `workspaces` | The account that owns chats, credits, payments and subscriptions. Each user gets a personal one; team workspaces are allowed for but not created yet. |

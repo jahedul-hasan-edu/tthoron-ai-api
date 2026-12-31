@@ -78,18 +78,7 @@ paths:
       summary: Send a sign-in code
       description: "Limits: 3 per destination per 10 minutes, 20 per IP per hour, and a daily cap on SMS and WhatsApp."
       security: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [channel, destination]
-              additionalProperties: false
-              properties:
-                channel: { $ref: "#/components/schemas/OtpChannel" }
-                destination: { type: string, description: "Email address, or a Bangladeshi mobile number (+8801… or 01…)." }
-            example: { channel: email, destination: you@example.com }
+      requestBody: { $ref: "#/components/requestBodies/SendCode" }
       responses:
         "202":
           description: Code issued
@@ -115,18 +104,251 @@ paths:
                 challenge_id: { type: string }
                 code: { type: string, description: Six digits. }
                 device_id: { type: string, description: A UUID. A new one is generated if it is missing or not a UUID. }
-                display_name: { type: string, description: Used only when the account is created. Cut to 60 bytes. }
+                display_name: { type: string, description: Used only when the account is created. Cut to 60 characters. }
       responses:
         "200": { description: Signed in, content: { application/json: { schema: { $ref: "#/components/schemas/Tokens" } } } }
         "400": { $ref: "#/components/responses/BadRequest" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /v1/auth/signup/code:
+    post:
+      tags: [Auth]
+      operationId: sendSignUpCode
+      summary: "Sign up, step 1: send a code"
+      description: The answer is the same whether or not the account exists. Same limits as `/v1/auth/otp/send`.
+      security: []
+      requestBody: { $ref: "#/components/requestBodies/SendCode" }
+      responses:
+        "202": { description: Code issued, content: { application/json: { schema: { $ref: "#/components/schemas/OtpChallenge" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "502": { $ref: "#/components/responses/ProviderDown" }
+  /v1/auth/signup:
+    post:
+      tags: [Auth]
+      operationId: signUp
+      summary: "Sign up, step 2: create the account with a password, and sign in"
+      description: |
+        An account that so far only used codes gets this password (`is_new_user` is false). One that already has a
+        password is refused with 409 (`reason: account_exists`). A refused password doesn't use up the code.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge_id, code, password]
+              additionalProperties: false
+              properties:
+                challenge_id: { type: string }
+                code: { type: string, description: Six digits. }
+                password: { $ref: "#/components/schemas/NewPassword" }
+                display_name: { type: string, description: Used only when the account is created. Cut to 60 characters. }
+                device_id: { type: string, description: A UUID. A new one is generated if it is missing or not a UUID. }
+      responses:
+        "200": { description: Signed in, content: { application/json: { schema: { $ref: "#/components/schemas/Tokens" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /v1/auth/login:
+    post:
+      tags: [Auth]
+      operationId: logIn
+      summary: Sign in with a password
+      description: |
+        A wrong password, an unknown account and an account without a password give the same 400
+        (`auth.password_invalid`). Limits: 10 attempts per account per 15 minutes and 100 per IP per hour; signing in
+        with a code still works then.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [identifier, password]
+              additionalProperties: false
+              properties:
+                identifier: { type: string, description: "Email address, or a Bangladeshi mobile number (+8801… or 01…)." }
+                password: { type: string, format: password }
+                device_id: { type: string, description: A UUID. A new one is generated if it is missing or not a UUID. }
+            example: { identifier: you@example.com, password: mango-river-boat }
+      responses:
+        "200": { description: Signed in, content: { application/json: { schema: { $ref: "#/components/schemas/Tokens" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /v1/auth/password/forgot:
+    post:
+      tags: [Auth]
+      operationId: forgotPassword
+      summary: "Forgot password, step 1: send a code"
+      description: |
+        Also how an account that only used codes gets its first password. The answer is the same whether or not the
+        account exists. Same limits as `/v1/auth/otp/send`.
+      security: []
+      requestBody: { $ref: "#/components/requestBodies/SendCode" }
+      responses:
+        "202": { description: Code issued, content: { application/json: { schema: { $ref: "#/components/schemas/OtpChallenge" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "502": { $ref: "#/components/responses/ProviderDown" }
+  /v1/auth/password/reset:
+    post:
+      tags: [Auth]
+      operationId: resetPassword
+      summary: "Forgot password, step 2: set a new password, and sign in"
+      description: |
+        Signs out every device, then signs in here. 404 (`reason: no_account`) means that the code was right but
+        nobody has signed up with this address. A refused password doesn't use up the code.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge_id, code, password]
+              additionalProperties: false
+              properties:
+                challenge_id: { type: string }
+                code: { type: string, description: Six digits. }
+                password: { $ref: "#/components/schemas/NewPassword" }
+                device_id: { type: string, description: A UUID. A new one is generated if it is missing or not a UUID. }
+      responses:
+        "200": { description: Signed in, content: { application/json: { schema: { $ref: "#/components/schemas/Tokens" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /v1/auth/password/change:
+    post:
+      tags: [Auth]
+      operationId: changePassword
+      summary: Change the password and sign out every other device
+      description: |
+        A wrong `current_password` gives 400 (`auth.password_invalid`). 409 with `reason: no_password` means that the
+        account has none yet (`has_password` in `/v1/me`): set one with `/v1/auth/password/forgot`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, password]
+              additionalProperties: false
+              properties:
+                current_password: { type: string, format: password }
+                password: { $ref: "#/components/schemas/NewPassword" }
+      responses:
+        "204": { description: Changed }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /v1/auth/social:
+    get:
+      tags: [Auth]
+      operationId: listSocialProviders
+      summary: Public IDs for the Google and Facebook buttons
+      description: Show a button only when its provider is not null.
+      security: []
+      responses:
+        "200":
+          description: The configured providers
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [google, facebook]
+                properties:
+                  google:
+                    type: [object, "null"]
+                    properties:
+                      client_id: { type: string, description: "Web client ID. On Android, pass it as the server client ID." }
+                  facebook:
+                    type: [object, "null"]
+                    properties:
+                      app_id: { type: string }
+                      version: { type: string, description: Graph API version for the JavaScript SDK. }
+              example: { google: { client_id: 1234-abc.apps.googleusercontent.com }, facebook: null }
+    post:
+      tags: [Auth]
+      operationId: socialSignIn
+      summary: Sign in with Google or Facebook (creates the account on first sign-in)
+      description: |
+        The server checks the token with the provider. The first time, an email address that the provider doesn't run
+        (anything but Gmail and Google Workspace) must be proven: the answer is then 202 with a code sent to it, to
+        finish with `/v1/auth/social/confirm`. That happens whether or not an account uses the address. If the person
+        can't open that mailbox, call this again with `without_email: true` for an account without an address.
+        `auth.social_invalid` (400): the provider refused the token.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [provider, token]
+              additionalProperties: false
+              properties:
+                provider: { $ref: "#/components/schemas/SocialProvider" }
+                token: { type: string, maxLength: 8192, description: "Google: the ID token (`credential`). Facebook: the user access token." }
+                device_id: { type: string, description: A UUID. A new one is generated if it is missing or not a UUID. }
+                without_email: { type: boolean, default: false }
+      responses:
+        "200": { description: Signed in, content: { application/json: { schema: { $ref: "#/components/schemas/Tokens" } } } }
+        "202":
+          description: Not signed in yet. A code was sent to `email`.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/OtpChallenge"
+                  - type: object
+                    required: [email]
+                    properties: { email: { type: string, description: "The address from the provider, to show to the person." } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "502": { $ref: "#/components/responses/ProviderDown" }
+  /v1/auth/social/confirm:
+    post:
+      tags: [Auth]
+      operationId: confirmSocialSignIn
+      summary: Finish a Google or Facebook sign-in with the emailed code
+      description: Joins the account that uses the address, or creates one with it.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge_id, code]
+              additionalProperties: false
+              properties:
+                challenge_id: { type: string }
+                code: { type: string, description: Six digits. }
+                device_id: { type: string, description: A UUID. A new one is generated if it is missing or not a UUID. }
+      responses:
+        "200": { description: Signed in, content: { application/json: { schema: { $ref: "#/components/schemas/Tokens" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
   /v1/auth/refresh:
     post:
       tags: [Auth]
       operationId: refreshTokens
       summary: Rotate the refresh token
-      description: Presenting an already-rotated token revokes the whole session (`auth.reuse_detected`).
+      description: |
+        Each refresh token works once. Repeating the call within 10 seconds (a second tab, a lost reply) returns
+        the same new refresh token. Later, or once the new token has been used, it revokes the whole session
+        (`auth.reuse_detected`). Sign the user out on 401 only: on a network or server error, keep the tokens and retry.
       security: []
       requestBody:
         required: true
@@ -308,6 +530,58 @@ paths:
         "200": { description: Updated profile, content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } } }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/me/contact/code:
+    post:
+      tags: [Account]
+      operationId: sendContactCode
+      summary: "Add an email or phone number, step 1: send a code"
+      description: |
+        For an account that lacks one, such as after a Facebook sign-in without an address. 409 with
+        `reason: contact_exists` if it already has one: this never replaces it. Same limits as `/v1/auth/otp/send`.
+      requestBody: { $ref: "#/components/requestBodies/SendCode" }
+      responses:
+        "202": { description: Code issued, content: { application/json: { schema: { $ref: "#/components/schemas/OtpChallenge" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "502": { $ref: "#/components/responses/ProviderDown" }
+  /v1/me/contact:
+    post:
+      tags: [Account]
+      operationId: addContact
+      summary: "Add an email or phone number, step 2: confirm the code"
+      description: "409 with `reason: contact_taken` if another account uses it."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge_id, code]
+              additionalProperties: false
+              properties:
+                challenge_id: { type: string }
+                code: { type: string, description: Six digits. }
+      responses:
+        "204": { description: Added }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /v1/me/linked-accounts/{provider}:
+    delete:
+      tags: [Account]
+      operationId: unlinkAccount
+      summary: Remove Google or Facebook sign-in and sign out every other device
+      description: "409 with `reason: last_sign_in` if the user couldn't sign in any more: add an email or phone number first."
+      parameters:
+        - { name: provider, in: path, required: true, schema: { $ref: "#/components/schemas/SocialProvider" } }
+      responses:
+        "204": { description: Removed }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
   /v1/devices:
     get:
       tags: [Account]
@@ -688,6 +962,20 @@ components:
       schema: { type: string, maxLength: 100 }
       description: A new value for each action; the same value when retrying it.
 
+  requestBodies:
+    SendCode:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [channel, destination]
+            additionalProperties: false
+            properties:
+              channel: { $ref: "#/components/schemas/OtpChannel" }
+              destination: { type: string, description: "Email address, or a Bangladeshi mobile number (+8801… or 01…)." }
+          example: { channel: email, destination: you@example.com }
+
   responses:
     Stream:
       description: |
@@ -704,7 +992,7 @@ components:
         text/event-stream:
           schema: { type: string }
     BadRequest:
-      description: Invalid input (`validation.*`, `auth.otp_invalid`)
+      description: Invalid input (`validation.*`, `auth.otp_invalid`, `auth.password_invalid`, `auth.social_invalid`)
       content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
     Unauthorized:
       description: Missing, invalid or expired token (`auth.*`)
@@ -754,6 +1042,13 @@ components:
         challenge_id: { type: string }
         expires_in: { type: integer, description: Seconds. }
         dev_code: { type: string, description: Local and dev only. }
+    SocialProvider: { type: string, enum: [google, facebook] }
+    NewPassword:
+      type: string
+      format: password
+      minLength: 8
+      maxLength: 128
+      description: Any characters. Common passwords and simple runs such as 12345678 are refused.
     Tokens:
       type: object
       required: [access_token, refresh_token, expires_in, is_new_user]
@@ -782,12 +1077,14 @@ components:
         topup_unlock: { type: boolean }
     Me:
       type: object
-      required: [id, display_name, email, phone, locale, created_at, workspace_id, entitlements]
+      required: [id, display_name, email, phone, has_password, linked_accounts, locale, created_at, workspace_id, entitlements]
       properties:
         id: { type: string, format: uuid }
         display_name: { type: string }
         email: { type: [string, "null"] }
         phone: { type: [string, "null"] }
+        has_password: { type: boolean, description: "False when the user hasn't set one." }
+        linked_accounts: { type: array, items: { $ref: "#/components/schemas/SocialProvider" } }
         locale: { type: string, enum: [en, bn] }
         created_at: { type: string, format: date-time }
         workspace_id: { type: string, format: uuid }

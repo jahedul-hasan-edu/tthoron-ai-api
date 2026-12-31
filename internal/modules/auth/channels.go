@@ -75,13 +75,13 @@ func (s *Service) tryOther(except string) string {
 	return "Try " + strings.Join(names, " or ") + " instead."
 }
 
-func (s *Service) deliver(ctx context.Context, ch, dest, code, cid string) error {
+func (s *Service) deliver(ctx context.Context, purpose Purpose, ch, dest, code, cid string) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	switch ch {
 	case "email":
 		if s.ch.Mail != nil {
-			return s.ch.Mail.Send(ctx, mailer.OTPMessage(dest, code, otpTTL, cid))
+			return s.ch.Mail.Send(ctx, mailer.OTPMessage(dest, codeName(purpose), code, otpTTL, cid))
 		}
 	case "sms":
 		if s.ch.SMS != nil {
@@ -93,6 +93,20 @@ func (s *Service) deliver(ctx context.Context, ch, dest, code, cid string) error
 		}
 	}
 	return nil // local/dev without an adapter: dev_code delivery
+}
+
+// codeName is what the email calls the code. Text messages just say "code".
+func codeName(p Purpose) string {
+	switch p {
+	case PurposeSignUp:
+		return "sign-up"
+	case PurposeReset:
+		return "password reset"
+	}
+	if strings.HasPrefix(string(p), "contact:") {
+		return "confirmation"
+	}
+	return "sign-in"
 }
 
 // deliveryError logs the provider failure for the operator and returns a user-facing error that

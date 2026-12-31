@@ -1,11 +1,12 @@
-// Package auth implements OTP sign-in, EdDSA access tokens, and rotating refresh tokens (01 §4.1).
+// Package auth implements sign-in by code, password, Google or Facebook, EdDSA access tokens, and rotating refresh
+// tokens (01 §4.1).
 //
-// MVP scope: email and phone OTP (the SMS/email adapter logs the code in local/dev and returns it
-// as dev_code so the web client can sign in without a gateway). Google Sign-In, step-up and
-// Play Integrity are later backlog items.
+// In local/dev a code is logged and returned as dev_code, so the web client can sign in without a gateway.
+// Step-up and Play Integrity are later backlog items.
 package auth
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/hmac"
@@ -14,8 +15,10 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/big"
 	"net/mail"
 	"regexp"
@@ -34,12 +37,14 @@ import (
 	"tthoron/backend/internal/platform/mailer"
 	"tthoron/backend/internal/platform/phone"
 	"tthoron/backend/internal/platform/redisx"
+	"tthoron/backend/internal/platform/social"
 )
 
 const (
 	accessTTL      = 15 * time.Minute
 	refreshSliding = 30 * 24 * time.Hour
 	refreshAbs     = 90 * 24 * time.Hour
+	refreshGrace   = 10 * time.Second // a repeated renewal this soon is a second tab or a lost reply, not theft
 	otpTTL         = 5 * time.Minute
 	otpMaxAttempts = 5
 )
@@ -50,13 +55,14 @@ type Bootstrapper interface {
 }
 
 type Service struct {
-	cfg  config.Config
-	db   *db.DB
-	rdb  redisx.Store
-	ch   Channels
-	boot Bootstrapper
-	log  *slog.Logger
-	pub  ed25519.PublicKey
+	cfg    config.Config
+	db     *db.DB
+	rdb    redisx.Store
+	ch     Channels
+	boot   Bootstrapper
+	log    *slog.Logger
+	social map[string]social.Verifier // "google" and "facebook"; missing = that sign-in is off
+	pubs   jwt.VerificationKeySet     // the current key, then the previous ones
 }
 
 // Channels are the configured OTP delivery adapters; nil means that channel is not configured.
@@ -67,15 +73,34 @@ type Channels struct {
 	WhatsApp phone.Sender
 }
 
-func New(cfg config.Config, d *db.DB, r redisx.Store, ch Channels, boot Bootstrapper, log *slog.Logger) *Service {
-	return &Service{cfg: cfg, db: d, rdb: r, ch: ch, boot: boot, log: log, pub: cfg.JWT.Priv.Public().(ed25519.PublicKey)}
+func New(cfg config.Config, d *db.DB, r redisx.Store, ch Channels, soc map[string]social.Verifier, boot Bootstrapper, log *slog.Logger) *Service {
+	pubs := jwt.VerificationKeySet{Keys: []jwt.VerificationKey{cfg.JWT.Priv.Public().(ed25519.PublicKey)}}
+	for _, k := range cfg.JWT.PreviousPubs {
+		pubs.Keys = append(pubs.Keys, k)
+	}
+	return &Service{cfg: cfg, db: d, rdb: r, ch: ch, social: soc, boot: boot, log: log, pubs: pubs}
 }
 
 // ── OTP ───────────────────────────────────────────────────────────────────
 
+// Purpose is what a code was sent for. A code works only for that, so a sign-in code read over someone's
+// shoulder or phished from them can't reset a password.
+type Purpose string
+
+const (
+	PurposeSignIn Purpose = ""
+	PurposeSignUp Purpose = "signup"
+	PurposeReset  Purpose = "reset"
+	PurposeAdmin  Purpose = "admin"
+	PurposeSocial Purpose = "social"
+)
+
 type SendReq struct {
-	Channel     string `json:"channel"` // email | sms
-	Destination string `json:"destination"`
+	Channel     string  `json:"channel"` // email | sms | whatsapp
+	Destination string  `json:"destination"`
+	Purpose     Purpose `json:"-"` // set by the route
+
+	extra map[string]string // kept with the code, for checkCode
 }
 type SendResp struct {
 	ChallengeID string `json:"challenge_id"`
@@ -155,11 +180,13 @@ func (s *Service) SendOTP(ctx context.Context, ip string, req SendReq) (SendResp
 	code := sixDigits()
 	cid := uuid.NewString()
 	key := "otpc:" + cid
-	if err := s.rdb.PutHash(ctx, key, map[string]string{"dest": dest, "channel": req.Channel, "mac": s.mac(cid, code), "attempts": "0"}, otpTTL); err != nil {
+	h := map[string]string{"dest": dest, "channel": req.Channel, "purpose": string(req.Purpose), "mac": s.mac(cid, code), "attempts": "0"}
+	maps.Copy(h, req.extra)
+	if err := s.rdb.PutHash(ctx, key, h, otpTTL); err != nil {
 		return SendResp{}, apperr.Wrap(err, "store otp")
 	}
 
-	if err := s.deliver(ctx, req.Channel, dest, code, cid); err != nil {
+	if err := s.deliver(ctx, req.Purpose, req.Channel, dest, code, cid); err != nil {
 		if !s.cfg.IsLocal() {
 			_ = s.rdb.Del(context.WithoutCancel(ctx), key)
 			return SendResp{}, s.deliveryError(req.Channel, cid, err)
@@ -202,28 +229,34 @@ type Tokens struct {
 	IsNewUser    bool   `json:"is_new_user"`
 }
 
-// CheckOTP verifies and consumes a challenge, returning its channel and destination.
+// CheckOTP verifies and consumes a challenge sent for purpose, returning its channel and destination.
 // Shared by user sign-in and admin sign-in (which never creates users).
-func (s *Service) CheckOTP(ctx context.Context, challengeID, code string) (channel, dest string, err error) {
+func (s *Service) CheckOTP(ctx context.Context, purpose Purpose, challengeID, code string) (channel, dest string, err error) {
+	h, err := s.checkCode(ctx, purpose, challengeID, code)
+	return h["channel"], h["dest"], err
+}
+
+// checkCode is CheckOTP returning everything kept with the code.
+func (s *Service) checkCode(ctx context.Context, purpose Purpose, challengeID, code string) (map[string]string, error) {
 	key := "otpc:" + challengeID
 	h, err := s.rdb.GetHash(ctx, key)
 	if err != nil {
-		return "", "", apperr.Wrap(err, "load otp")
+		return nil, apperr.Wrap(err, "load otp")
 	}
-	if len(h) == 0 {
-		return "", "", apperr.New(apperr.OTPInvalid, "Code expired. Request a new one.")
+	if len(h) == 0 || Purpose(h["purpose"]) != purpose {
+		return nil, apperr.New(apperr.OTPInvalid, "Code expired. Request a new one.")
 	}
 	attempts, _ := s.rdb.IncrHash(ctx, key, "attempts")
 	if attempts > otpMaxAttempts {
 		s.rdb.Del(ctx, key)
-		return "", "", apperr.New(apperr.OTPLocked, "Too many attempts. Request a new code.")
+		return nil, apperr.New(apperr.OTPLocked, "Too many attempts. Request a new code.")
 	}
 	if subtle.ConstantTimeCompare([]byte(h["mac"]), []byte(s.mac(challengeID, strings.TrimSpace(code)))) != 1 {
-		return "", "", apperr.New(apperr.OTPInvalid, "That code isn't right.",
+		return nil, apperr.New(apperr.OTPInvalid, "That code isn't right.",
 			map[string]any{"attempts_left": otpMaxAttempts - attempts})
 	}
 	s.rdb.Del(ctx, key) // single use
-	return h["channel"], h["dest"], nil
+	return h, nil
 }
 
 // contactColumn is the app.users column that holds a channel's destination. SMS and WhatsApp both
@@ -235,68 +268,105 @@ func contactColumn(channel string) string {
 	return "phone_e164"
 }
 
+// VerifyOTP signs in with a code, creating the account on the first sign-in.
 func (s *Service) VerifyOTP(ctx context.Context, ip, ua string, req VerifyReq) (Tokens, error) {
-	channel, dest, err := s.CheckOTP(ctx, req.ChallengeID, req.Code)
+	channel, dest, err := s.CheckOTP(ctx, PurposeSignIn, req.ChallengeID, req.Code)
 	if err != nil {
 		return Tokens{}, err
 	}
-	h := map[string]string{"channel": channel, "dest": dest}
-
-	deviceID, err := uuid.Parse(req.DeviceID)
-	if err != nil {
-		deviceID = ids.New()
-	}
-
-	var userID, wsID uuid.UUID
-	var risk string
-	isNew := false
-	col := contactColumn(h["channel"])
+	var out Tokens
 	err = s.db.WithTx(ctx, func(ctx context.Context) error {
-		var u struct {
-			ID       uuid.UUID
-			RiskTier string
-			Status   string
+		u, found, err := s.findAccount(ctx, channel, dest)
+		if err != nil {
+			return err
 		}
-		res := s.db.Conn(ctx).Raw(`SELECT id, risk_tier, status FROM app.users WHERE `+col+` = ? AND deleted_at IS NULL`, h["dest"]).Scan(&u)
-		if res.Error != nil {
-			return res.Error
-		}
-		if res.RowsAffected == 0 {
-			isNew = true
-			u.ID, u.RiskTier, u.Status = ids.New(), "standard", "active"
-			name := strings.TrimSpace(req.DisplayName)
-			if name == "" {
-				name = strings.SplitN(h["dest"], "@", 2)[0]
-			}
-			if len(name) > 60 {
-				name = name[:60]
-			}
-			if err := s.db.Conn(ctx).Exec(`INSERT INTO app.users (id, display_name, `+col+`) VALUES (?, ?, ?)`, u.ID, name, h["dest"]).Error; err != nil {
-				return err
-			}
-			if _, err := s.boot.Bootstrap(ctx, u.ID, name); err != nil {
+		if !found {
+			if u, err = s.createAccount(ctx, channel, dest, req.DisplayName); err != nil {
 				return err
 			}
 		}
-		if u.Status == "suspended" {
-			return apperr.New(apperr.Suspended, "This account is suspended.")
-		}
-		userID, risk = u.ID, u.RiskTier
-		return s.db.Conn(ctx).Raw(`SELECT id FROM app.workspaces WHERE owner_id = ? AND kind = 'personal'`, userID).Row().Scan(&wsID)
+		out, err = s.newSession(ctx, u, req.DeviceID, ip, ua)
+		out.IsNewUser = !found
+		return err
 	})
 	if err != nil {
 		return Tokens{}, err
 	}
-	t, err := s.issue(ctx, userID, wsID, deviceID, risk, ids.New(), ip, ua, time.Now().Add(refreshAbs))
-	t.IsNewUser = isNew
-	return t, err
+	return out, nil
 }
 
-// issue creates a session row (one per refresh token) and signs an access token.
-func (s *Service) issue(ctx context.Context, userID, wsID, deviceID uuid.UUID, risk string, family uuid.UUID, ip, ua string, absExp time.Time) (Tokens, error) {
+type account struct {
+	ID       uuid.UUID
+	RiskTier string
+	Status   string
+	Email    *string
+}
+
+// findAccount returns the account that a proven contact signs in to, locked for this transaction.
+func (s *Service) findAccount(ctx context.Context, channel, dest string) (u account, found bool, err error) {
+	res := s.db.Conn(ctx).Raw(`SELECT id, risk_tier, status, email::text AS email FROM app.users
+		WHERE `+contactColumn(channel)+` = ? AND deleted_at IS NULL FOR NO KEY UPDATE`, dest).Scan(&u)
+	return u, res.RowsAffected > 0, res.Error
+}
+
+// lockAccount locks an account by ID: "SHARE" to open or renew a session, "NO KEY UPDATE" to end sessions. The two
+// wait for each other. Lock the account before its session rows, or two requests could deadlock.
+func (s *Service) lockAccount(ctx context.Context, id uuid.UUID, mode string) (u account, err error) {
+	res := s.db.Conn(ctx).Raw(`SELECT id, risk_tier, status, email::text AS email FROM app.users WHERE id = ? FOR `+mode, id).Scan(&u)
+	if res.Error == nil && (res.RowsAffected == 0 || u.Status == "deleted") {
+		return u, apperr.New(apperr.AuthInvalid, "account unavailable")
+	}
+	return u, res.Error
+}
+
+// createAccount makes an account with a proven contact, or without one (channel "") for a social sign-in.
+func (s *Service) createAccount(ctx context.Context, channel, dest, name string) (account, error) {
+	u := account{ID: ids.New(), RiskTier: "standard", Status: "active"}
+	var phone *string
+	switch channel {
+	case "":
+	case "email":
+		u.Email = &dest
+	default:
+		phone = &dest
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = cmp.Or(strings.SplitN(dest, "@", 2)[0], "User")
+	}
+	if r := []rune(name); len(r) > 60 {
+		name = string(r[:60])
+	}
+	if err := s.db.Conn(ctx).Exec(`INSERT INTO app.users (id, display_name, email, phone_e164) VALUES (?, ?, ?, ?)`, u.ID, name, u.Email, phone).Error; err != nil {
+		if db.IsUnique(err, "") {
+			return u, apperr.New(apperr.Conflict, "This account was just created. Sign in instead.")
+		}
+		return u, err
+	}
+	_, err := s.boot.Bootstrap(ctx, u.ID, name)
+	return u, err
+}
+
+// newSession signs the account in on a device. Call it in the transaction that found the account.
+func (s *Service) newSession(ctx context.Context, u account, device, ip, ua string) (Tokens, error) {
+	if u.Status == "suspended" {
+		return Tokens{}, apperr.New(apperr.Suspended, "This account is suspended.")
+	}
+	deviceID, err := uuid.Parse(device)
+	if err != nil {
+		deviceID = ids.New()
+	}
+	var wsID uuid.UUID
+	if err := s.db.Conn(ctx).Raw(`SELECT id FROM app.workspaces WHERE owner_id = ? AND kind = 'personal'`, u.ID).Row().Scan(&wsID); err != nil {
+		return Tokens{}, err
+	}
 	raw := make([]byte, 32)
 	_, _ = rand.Read(raw)
-	refresh := base64.RawURLEncoding.EncodeToString(raw)
+	return s.issue(ctx, base64.RawURLEncoding.EncodeToString(raw), u.ID, wsID, deviceID, u.RiskTier, ids.New(), ip, ua, time.Now().Add(refreshAbs))
+}
+
+// issue creates a session row (one per refresh token) for the given refresh token and signs an access token.
+func (s *Service) issue(ctx context.Context, refresh string, userID, wsID, deviceID uuid.UUID, risk string, family uuid.UUID, ip, ua string, absExp time.Time) (Tokens, error) {
 	hash := sha256.Sum256([]byte(refresh))
 	sid := ids.New()
 	exp := time.Now().Add(refreshSliding)
@@ -310,6 +380,11 @@ func (s *Service) issue(ctx context.Context, userID, wsID, deviceID uuid.UUID, r
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, '')::inet)`, sid, userID, deviceID, family, hash[:], ua, exp, absExp, ip).Error; err != nil {
 		return Tokens{}, err
 	}
+	return s.sign(refresh, userID, wsID, deviceID, risk, family)
+}
+
+// sign makes an access token for a session family and pairs it with the family's refresh token.
+func (s *Service) sign(refresh string, userID, wsID, deviceID uuid.UUID, risk string, family uuid.UUID) (Tokens, error) {
 	now := time.Now()
 	claims := jwt.MapClaims{
 		"sub": userID.String(), "sid": family.String(), "did": deviceID.String(), "wid": wsID.String(),
@@ -325,16 +400,38 @@ func (s *Service) issue(ctx context.Context, userID, wsID, deviceID uuid.UUID, r
 	return Tokens{AccessToken: signed, RefreshToken: refresh, ExpiresIn: int(accessTTL.Seconds())}, nil
 }
 
-// Refresh rotates the refresh token. Presenting an already-rotated token revokes the whole family.
+// successor is the refresh token that replaces refresh. It is derived, not random, so that a repeated renewal
+// gets the same token again without the server storing it. Only the server can derive it.
+func (s *Service) successor(refresh string) string {
+	m := hmac.New(sha256.New, s.cfg.OTPPepper)
+	m.Write([]byte("refresh-successor:" + refresh))
+	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
+}
+
+// Refresh rotates the refresh token. Presenting an already-rotated token again within refreshGrace returns the
+// same new token; later, it means that the token was copied, and revokes the whole family.
 func (s *Service) Refresh(ctx context.Context, ip, ua, refresh string) (Tokens, error) {
 	hash := sha256.Sum256([]byte(refresh))
+	next := s.successor(refresh)
+	nextHash := sha256.Sum256([]byte(next))
 	var out Tokens
+	var reused uuid.UUID // the family to block
 	err := s.db.WithTx(ctx, func(ctx context.Context) error {
 		var row struct {
 			ID, UserID, DeviceID, FamilyID uuid.UUID
 			ExpiresAt, AbsoluteExpiresAt   time.Time
 			RevokedAt                      *time.Time
 			ReplacedBy                     *uuid.UUID
+		}
+		var owner struct{ UserID uuid.UUID }
+		if res := s.db.Conn(ctx).Raw(`SELECT user_id FROM app.sessions WHERE refresh_hash = ?`, hash[:]).Scan(&owner); res.Error != nil {
+			return res.Error
+		} else if res.RowsAffected == 0 {
+			return apperr.New(apperr.AuthInvalid, "invalid refresh token")
+		}
+		u, err := s.lockAccount(ctx, owner.UserID, "SHARE")
+		if err != nil {
+			return err
 		}
 		res := s.db.Conn(ctx).Raw(`SELECT id, user_id, device_id, family_id, expires_at, absolute_expires_at, revoked_at, replaced_by
 			FROM app.sessions WHERE refresh_hash = ? FOR UPDATE`, hash[:]).Scan(&row)
@@ -344,41 +441,53 @@ func (s *Service) Refresh(ctx context.Context, ip, ua, refresh string) (Tokens, 
 		if res.RowsAffected == 0 {
 			return apperr.New(apperr.AuthInvalid, "invalid refresh token")
 		}
-		if row.ReplacedBy != nil || row.RevokedAt != nil {
-			// Reuse detected: revoke the family and deny outstanding access tokens.
-			s.db.Conn(ctx).Exec(`UPDATE app.sessions SET revoked_at = now() WHERE family_id = ? AND revoked_at IS NULL`, row.FamilyID)
-			_ = s.rdb.Deny(ctx, row.FamilyID.String(), accessTTL)
-			s.log.Warn("refresh token reuse detected", "family_id", row.FamilyID)
-			return apperr.New(apperr.AuthReuse, "session revoked")
+		repeat := false // replaced moments ago, and the replacement is unused and live
+		if row.ReplacedBy != nil {
+			// A separate statement, so that it sees the replacement committed while this one waited for the lock.
+			if err := s.db.Conn(ctx).Raw(`SELECT EXISTS (SELECT 1 FROM app.sessions n JOIN app.sessions o ON o.replaced_by = n.id
+				WHERE o.id = ? AND n.refresh_hash = ? AND n.revoked_at IS NULL AND o.revoked_at > clock_timestamp() - make_interval(secs => ?))`,
+				row.ID, nextHash[:], int(refreshGrace.Seconds())).Row().Scan(&repeat); err != nil {
+				return err
+			}
+		}
+		if row.RevokedAt != nil && !repeat {
+			// Reuse detected. Return no error: that would roll the revocation back.
+			reused = row.FamilyID
+			return s.db.Conn(ctx).Exec(`UPDATE app.sessions SET revoked_at = now() WHERE family_id = ? AND revoked_at IS NULL`, row.FamilyID).Error
 		}
 		if time.Now().After(row.ExpiresAt) {
 			return apperr.New(apperr.AuthExpired, "session expired")
 		}
-		var u struct {
-			RiskTier string
-			Status   string
-		}
-		if err := s.db.Conn(ctx).Raw(`SELECT risk_tier, status FROM app.users WHERE id = ?`, row.UserID).Scan(&u).Error; err != nil {
-			return err
-		}
-		if u.Status == "suspended" || u.Status == "deleted" {
+		if u.Status == "suspended" {
 			return apperr.New(apperr.AuthInvalid, "account unavailable")
 		}
 		var wsID uuid.UUID
 		if err := s.db.Conn(ctx).Raw(`SELECT id FROM app.workspaces WHERE owner_id = ? AND kind = 'personal'`, row.UserID).Row().Scan(&wsID); err != nil {
 			return err
 		}
-		t, err := s.issue(ctx, row.UserID, wsID, row.DeviceID, u.RiskTier, row.FamilyID, ip, ua, row.AbsoluteExpiresAt)
+		if repeat {
+			t, err := s.sign(next, row.UserID, wsID, row.DeviceID, u.RiskTier, row.FamilyID)
+			out = t
+			return err
+		}
+		t, err := s.issue(ctx, next, row.UserID, wsID, row.DeviceID, u.RiskTier, row.FamilyID, ip, ua, row.AbsoluteExpiresAt)
 		if err != nil {
 			return err
 		}
-		newHash := sha256.Sum256([]byte(t.RefreshToken))
-		if err := s.db.Conn(ctx).Exec(`UPDATE app.sessions SET revoked_at = now(), replaced_by = (SELECT id FROM app.sessions WHERE refresh_hash = ?) WHERE id = ?`, newHash[:], row.ID).Error; err != nil {
+		if err := s.db.Conn(ctx).Exec(`UPDATE app.sessions SET revoked_at = now(), replaced_by = (SELECT id FROM app.sessions WHERE refresh_hash = ?) WHERE id = ?`, nextHash[:], row.ID).Error; err != nil {
 			return err
 		}
 		out = t
 		return nil
 	})
+	if err == nil && reused != uuid.Nil {
+		s.log.Warn("refresh token reuse detected", "family_id", reused)
+		// Outside the transaction: the store may need a connection of its own.
+		if derr := s.rdb.Deny(context.WithoutCancel(ctx), reused.String(), accessTTL); derr != nil {
+			s.log.Error("deny reused session", "family_id", reused, "err", derr)
+		}
+		return Tokens{}, apperr.New(apperr.AuthReuse, "session revoked")
+	}
 	return out, err
 }
 
@@ -392,10 +501,10 @@ func (s *Service) Logout(ctx context.Context, p principal.Principal) error {
 // Verify implements httpx.Verifier: local signature check plus the Redis session denylist.
 func (s *Service) Verify(c *gin.Context, token string) (principal.Principal, error) {
 	claims := jwt.MapClaims{}
-	_, err := jwt.ParseWithClaims(token, claims, func(t *jwt.Token) (any, error) { return s.pub, nil },
+	_, err := jwt.ParseWithClaims(token, claims, func(*jwt.Token) (any, error) { return s.pubs, nil },
 		jwt.WithValidMethods([]string{"EdDSA"}), jwt.WithAudience("tthoron-api"), jwt.WithIssuer("tthoron"))
 	if err != nil {
-		if strings.Contains(err.Error(), "expired") {
+		if errors.Is(err, jwt.ErrTokenExpired) {
 			return principal.Principal{}, apperr.New(apperr.AuthExpired, "access token expired")
 		}
 		return principal.Principal{}, apperr.New(apperr.AuthInvalid, "invalid access token")

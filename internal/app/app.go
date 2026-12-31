@@ -30,6 +30,7 @@ import (
 	"tthoron/backend/internal/platform/mailer"
 	"tthoron/backend/internal/platform/phone"
 	"tthoron/backend/internal/platform/redisx"
+	"tthoron/backend/internal/platform/social"
 )
 
 type App struct {
@@ -87,7 +88,14 @@ func wire(cfg config.Config, log *slog.Logger, d *db.DB, r redisx.Store) *App {
 	if cfg.Phone.WAToken != "" {
 		chans.WhatsApp = phone.NewWhatsApp(cfg.Phone.WAToken, cfg.Phone.WAPhoneID, cfg.Phone.WATemplate, cfg.Phone.WALang)
 	}
-	au := auth.New(cfg, d, r, chans, usr, log)
+	soc := map[string]social.Verifier{}
+	if len(cfg.Social.GoogleClientIDs) > 0 {
+		soc["google"] = social.NewGoogle(cfg.Social.GoogleClientIDs)
+	}
+	if cfg.Social.FacebookAppID != "" {
+		soc["facebook"] = social.NewFacebook(cfg.Social.FacebookAppID, cfg.Social.FacebookAppSecret)
+	}
+	au := auth.New(cfg, d, r, chans, soc, usr, log)
 	pay := payment.New(cfg, d, cat, crd, sub)
 	gw := gateway.New(cfg, log)
 	ch := chat.New(d, r, cat, ent, crd, gw, log)

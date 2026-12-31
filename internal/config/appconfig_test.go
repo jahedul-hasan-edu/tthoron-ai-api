@@ -58,3 +58,27 @@ func TestAppConfigErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviousJWTKeys(t *testing.T) {
+	setCfg(t, `{"db": {"dsn": "postgres://x"}, "auth": {"jwt_previous_public_keys": ["not a key"]}}`)
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "auth.jwt_previous_public_keys must be base64 of 32 bytes") {
+		t.Fatalf("a bad key was accepted: %v", err)
+	}
+	setCfg(t, `{"db": {"dsn": "postgres://x"}, "auth": {"jwt_previous_public_keys": ["`+strings.Repeat("A", 43)+`=", "`+strings.Repeat("B", 42)+`A="]}}`)
+	c, err := Load()
+	if len(c.JWT.PreviousPubs) != 2 {
+		t.Fatalf("got %d keys (%v), want 2", len(c.JWT.PreviousPubs), err)
+	}
+}
+
+func TestSocialSignIn(t *testing.T) {
+	setCfg(t, `{"db": {"dsn": "postgres://x"}, "auth": {"google_client_ids": ["12-ab.apps.googleusercontent.com", "GOCSPX-oops"], "facebook_app_id": "123"}}`)
+	c, err := Load()
+	if err == nil || !strings.Contains(err.Error(), `"GOCSPX-oops" is not a client ID`) || strings.Contains(err.Error(), "12-ab") ||
+		!strings.Contains(err.Error(), "needs both auth.facebook_app_id and auth.facebook_app_secret") {
+		t.Fatalf("bad settings were accepted: %v", err)
+	}
+	if len(c.Social.GoogleClientIDs) != 2 || c.Social.GoogleClientIDs[0] != "12-ab.apps.googleusercontent.com" || c.Social.FacebookAppID != "123" {
+		t.Fatalf("got %+v", c.Social)
+	}
+}

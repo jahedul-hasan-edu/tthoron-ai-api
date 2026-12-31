@@ -84,7 +84,7 @@ func TestWhatsAppAndSMSShareAnAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(d.Close)
-	s := New(cfg, d, redisx.NewMemory(), Channels{}, user.New(d, credit.New(d), nil), log)
+	s := New(cfg, d, redisx.NewMemory(), Channels{}, nil, user.New(d, credit.New(d), nil), log)
 
 	signIn := func(channel, dest string) (isNew bool) {
 		t.Helper()

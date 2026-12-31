@@ -46,6 +46,8 @@ type Me struct {
 	DisplayName  string          `json:"display_name"`
 	Email        *string         `json:"email"`
 	Phone        *string         `json:"phone"`
+	HasPassword  bool            `json:"has_password"`
+	Linked       []string        `json:"linked_accounts" gorm:"-"` // google, facebook
 	Locale       string          `json:"locale"`
 	CreatedAt    time.Time       `json:"created_at"`
 	WorkspaceID  uuid.UUID       `json:"workspace_id" gorm:"-"`
@@ -54,14 +56,18 @@ type Me struct {
 
 func (s *Service) me(ctx context.Context, userID, wsID uuid.UUID, risk string) (Me, error) {
 	var m Me
-	res := s.db.Conn(ctx).Raw(`SELECT id, display_name, email::text AS email, phone_e164 AS phone, locale, created_at FROM app.users WHERE id = ?`, userID).Scan(&m)
+	res := s.db.Conn(ctx).Raw(`SELECT id, display_name, email::text AS email, phone_e164 AS phone, locale, created_at,
+		EXISTS (SELECT 1 FROM app.user_passwords p WHERE p.user_id = users.id) AS has_password FROM app.users WHERE id = ?`, userID).Scan(&m)
 	if res.Error != nil {
 		return m, res.Error
 	}
 	if res.RowsAffected == 0 {
 		return m, apperr.New(apperr.NotFound, "not found")
 	}
-	m.WorkspaceID = wsID
+	m.WorkspaceID, m.Linked = wsID, []string{}
+	if err := s.db.Conn(ctx).Raw(`SELECT DISTINCT provider FROM app.user_identities WHERE user_id = ? ORDER BY provider`, userID).Scan(&m.Linked).Error; err != nil {
+		return m, err
+	}
 	ent, err := s.ent.For(ctx, wsID, risk)
 	m.Entitlements = ent
 	return m, err

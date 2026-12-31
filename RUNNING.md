@@ -1,7 +1,7 @@
 # Running the backend (Core MVP)
 
 
-Go API (Gin + pgx/GORM) for the Core MVP slice: OTP sign-in, catalog (Bronze · Silver · Gold),
+Go API (Gin + pgx/GORM) for the Core MVP slice: sign-in by code, password, Google or Facebook, catalog (Bronze · Silver · Gold),
 credit wallet (holds → settle → ledger), BDT top-ups (৳5 minimum) and subscriptions via a test
 gateway, streaming chat (SSE) with health guardrails, and usage summaries.
 
@@ -76,6 +76,9 @@ unset and set `APP_CONFIG_SSM_PARAMETER` to the parameter's name. It is read onc
 | `state.redis_url` | no | Optional. Empty → ephemeral state lives in Postgres (migration 0006) |
 | `state.store` | no | `postgres` (default) \| `memory` (local/dev only, single instance) when `redis_url` is empty |
 | `auth.jwt_ed25519_seed`, `auth.otp_pepper` | yes | From `go run ./cmd/keygen`. `auth.jwt_kid` defaults to `k1` |
+| `auth.jwt_previous_public_keys` | no | Array of public keys whose access tokens are still accepted after `auth.jwt_ed25519_seed` changes. To change the seed without signing anyone out, paste both fields from `go run ./cmd/keygen rotate`; empty the list again after 15 minutes. On AWS, release a version that knows this field before storing it |
+| `auth.google_client_ids` | no | Google sign-in: OAuth client IDs whose tokens are accepted, the web client's first. From Google Cloud Console → Google Auth Platform → Clients. Empty = off |
+| `auth.facebook_app_id`, `auth.facebook_app_secret` | no | Facebook sign-in, from Meta for Developers → your app → App settings → Basic. Both or neither |
 | `admin.jwt_ed25519_seed`, `admin.totp_key` | yes | From `go run ./cmd/keygen`. Separate admin key ring; `totp_key` encrypts authenticator secrets, so rotating it forces every admin to re-enrol |
 | `providers.keys_key` | no | From `go run ./cmd/keygen`. AES-256 key that encrypts provider API keys entered in the admin console (stored as ciphertext in `app.providers.api_key_enc`, never returned by the API). Empty = saving a key is refused, so no provider can be used (local runs fall back to the fake provider). Rotating it makes stored keys unreadable: re-enter them |
 | `admin.allowed_cidrs` | prod | Array of networks allowed to reach the admin API (VPN / office). Required outside local/dev |
@@ -178,7 +181,7 @@ when many instances would exhaust `max_connections`. Behind a pooler, `statement
 
 | Area | Status |
 |------|--------|
-| Auth | Email/phone OTP, EdDSA JWT (15 min), rotating refresh with reuse detection. Dev delivery returns `dev_code`; SMS/email adapters, Google Sign-In, Play Integrity: later |
+| Auth | Email/phone OTP; passwords (sign-up, login, forgot, reset, change; Argon2id); Google and Facebook; EdDSA JWT (15 min), rotating refresh with reuse detection. Dev delivery returns `dev_code`; SMS/email adapters, Play Integrity: later |
 | Credits | Full hold → settle → ledger with consumption order, lazy expiry, daily allowance, hold sweeper |
 | Payments | Idempotent intents, ৳5 minimum, exactly-once fulfilment, gateway fee captured. **Gateway is a local test checkout**; SSLCommerz/bKash/Nagad adapters: later |
 | Chat | SSE per 01 §6.3, reattach (`Last-Event-ID`) and cancel from any instance, idempotent sends, entitlement + D-11, concurrency slots, RPM limits |

@@ -15,6 +15,8 @@ const (
 	AuthReuse          Code = "auth.reuse_detected"
 	OTPInvalid         Code = "auth.otp_invalid"
 	OTPLocked          Code = "auth.otp_locked"
+	PasswordInvalid    Code = "auth.password_invalid"
+	SocialInvalid      Code = "auth.social_invalid"
 	PlanModelNotAllow  Code = "plan.model_not_allowed"
 	PlanLimit          Code = "plan.limit_exceeded"
 	PlanFeature        Code = "plan.feature_not_included"
@@ -34,7 +36,7 @@ const (
 )
 
 var status = map[Code]int{
-	Validation: 400, AmountBelowMin: 400, OTPInvalid: 400,
+	Validation: 400, AmountBelowMin: 400, OTPInvalid: 400, PasswordInvalid: 400, SocialInvalid: 400,
 	AuthInvalid: 401, AuthExpired: 401, AuthReuse: 401,
 	CreditsInsufficent: 402, PaymentFailed: 402,
 	PlanModelNotAllow: 403, PlanLimit: 403, PlanFeature: 403,

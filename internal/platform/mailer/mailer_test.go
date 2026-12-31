@@ -25,7 +25,7 @@ func TestResendSend(t *testing.T) {
 
 	r := NewResend("re_test", "Tthoron AI <login@mail.example.com>")
 	r.base = srv.URL
-	m := OTPMessage("user@example.com", "123456", 5*time.Minute, "cid-1")
+	m := OTPMessage("user@example.com", "sign-in", "123456", 5*time.Minute, "cid-1")
 	if err := r.Send(context.Background(), m); err != nil {
 		t.Fatal(err)
 	}

@@ -83,7 +83,7 @@ func (s *Service) registerAuth(g *gin.RouterGroup) {
 			// Unknown or disabled: same response shape, no code delivered (no enumeration).
 			return gin.H{"challenge_id": uuid.NewString(), "expires_in": 300}, nil
 		}
-		resp, err := s.auth.SendOTP(ctx, c.ClientIP(), auth.SendReq{Channel: "email", Destination: a.Email})
+		resp, err := s.auth.SendOTP(ctx, c.ClientIP(), auth.SendReq{Channel: "email", Destination: a.Email, Purpose: auth.PurposeAdmin})
 		if err != nil {
 			return nil, err
 		}
@@ -99,7 +99,7 @@ func (s *Service) registerAuth(g *gin.RouterGroup) {
 			return nil, err
 		}
 		ctx := c.Request.Context()
-		ch, dest, err := s.auth.CheckOTP(ctx, req.ChallengeID, req.Code)
+		ch, dest, err := s.auth.CheckOTP(ctx, auth.PurposeAdmin, req.ChallengeID, req.Code)
 		if err != nil {
 			return nil, err
 		}

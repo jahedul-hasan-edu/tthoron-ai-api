@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -63,7 +64,7 @@ var editableStatus = map[string]bool{"active": true, "restricted": true, "suspen
 func (p *UserWriteP) validate(create bool) error {
 	if p.Name != nil {
 		n := strings.TrimSpace(*p.Name)
-		if len(n) > 60 {
+		if utf8.RuneCountInString(n) > 60 {
 			return apperr.New(apperr.Validation, "name must be at most 60 characters")
 		}
 		p.Name = &n
@@ -242,7 +243,13 @@ func (s *Service) userActions(m map[string]action) {
 				phone = p.Phone.V
 			}
 			if email == nil && phone == nil {
-				return nil, apperr.New(apperr.Validation, "a user needs an email or a phone number to sign in")
+				var social bool // signs in with Google or Facebook
+				if err := s.db.Conn(ctx).Raw(`SELECT EXISTS (SELECT 1 FROM app.user_identities WHERE user_id = ?)`, p.UserID).Row().Scan(&social); err != nil {
+					return nil, err
+				}
+				if !social {
+					return nil, apperr.New(apperr.Validation, "a user needs an email or a phone number to sign in")
+				}
 			}
 			if p.DeviceID.V != nil {
 				var active bool
@@ -283,7 +290,8 @@ func (s *Service) userActions(m map[string]action) {
 		}}
 
 	// Delete is a soft delete: the user keeps their ID for the ledger and payments history, but
-	// contact details are removed (freeing the email/phone), sessions end and devices are deleted.
+	// contact details, password and linked Google/Facebook accounts are removed (freeing them for a new account),
+	// sessions end and devices are deleted.
 	m["users.delete"] = action{Perm: PermUsersWrite, Target: userTarget,
 		Exec: func(ctx context.Context, _ *Actor, raw json.RawMessage, _ string) (any, error) {
 			p, err := dec[UserWriteP](raw)
@@ -293,6 +301,11 @@ func (s *Service) userActions(m map[string]action) {
 			if err := s.exec(ctx, `UPDATE app.users SET status = 'deleted', deleted_at = now(), email = NULL, phone_e164 = NULL,
 				device_id = NULL, suspended_until = NULL, updated_at = now() WHERE id = ? AND status <> 'deleted'`, p.UserID); err != nil {
 				return nil, err
+			}
+			for _, table := range []string{"app.user_passwords", "app.user_identities"} {
+				if err := s.db.Conn(ctx).Exec(`DELETE FROM `+table+` WHERE user_id = ?`, p.UserID).Error; err != nil {
+					return nil, err
+				}
 			}
 			res := s.db.Conn(ctx).Exec(`DELETE FROM app.devices WHERE user_id = ?`, p.UserID)
 			if res.Error != nil {
