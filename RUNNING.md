@@ -11,7 +11,7 @@ gateway, streaming chat (SSE) with health guardrails, and usage summaries.
 cd backend-api
 go run ./cmd/keygen            # paste the values into APP_CONFIG in backend-api/.env (see fields below)
 go run ./cmd/migrate up        # schema + seed (plans, models, prices, top-up packs)
-go run ./cmd/api               # API on :1000, admin API on :9090
+go run ./cmd/api               # all APIs on :1000
 ```
 
 Local Postgres used in development is a portable PostgreSQL 17 in `backend-api/.tools/pgsql`
@@ -39,10 +39,10 @@ After adding a migration, run `python migrations/baseline/generate.py` (it expla
 
 ## API docs (Swagger UI)
 
-With `app.env` `local` or `dev`, each listener serves Swagger UI for its own API:
+With `app.env` `local` or `dev`, Swagger UI is served for both APIs:
 
 - Public API: http://localhost:1000/docs
-- Admin API: http://localhost:9090/docs
+- Admin API: http://localhost:1000/admin/docs
 
 The contracts are `api/public.yaml` and `api/admin.yaml` (OpenAPI 3.1, written by hand). `go test ./...`
 fails when a route or an admin permission changes without them. It does not compare request and
@@ -66,7 +66,7 @@ unset and set `APP_CONFIG_SSM_PARAMETER` to the parameter's name. It is read onc
 |-----|----------|-------|
 | `app.env` | yes | `local` enables dev OTP codes in responses and the fake payment gateway |
 | `app.serve` | no | Which listeners this process starts: `all` (default), `api` (public API only; the `admin.*` secrets are then optional) or `admin` (admin API only) |
-| `app.http_addr`, `admin.addr` | no | API listener (`:1000`) and admin API listener (`:9090`). Never expose the admin one publicly |
+| `app.http_addr`, `admin.addr` | no | The listener (`:1000`) serves `/v1`, `/mobile/v1` (the same operations, for the mobile app) and `/admin/v1`. Set `admin.addr` (e.g. `:9090`) to give the admin API a port of its own and keep it off the public one, as Lightsail and AWS do |
 | `app.public_url`, `app.web_url`, `app.web_origins` | no | API public URL (Caddy's HTTPS domain on Lightsail), checkout return URL, CORS allowlist (array) |
 | `app.trusted_proxies` | prod, behind a proxy | Array of IPs/CIDRs of your load balancer. Only they may set `X-Forwarded-For`; empty means the TCP peer address is the client IP (rate limits, admin allowlist and IP pinning rely on it). Ignored on AWS Lambda, see below |
 | `db.dsn` | yes | Any PostgreSQL ≥ 14 URL |
@@ -114,7 +114,7 @@ Deployment, and what a merge to `main` releases: [deploy/aws/README.md](deploy/a
 
 ## Admin console
 
-The operator console is its own web app, `admin-ui/`, backed by `/admin/v1` on `admin.addr`. There is
+The operator console is its own web app, `admin-ui/`, backed by `/admin/v1` on the API's port (or `admin.addr`, if set). There is
 no self-signup; create the first admin from the command line:
 
 ```powershell

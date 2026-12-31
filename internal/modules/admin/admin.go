@@ -180,7 +180,7 @@ func (s *Service) ipAllowed() gin.HandlerFunc {
 	}
 }
 
-// Engine builds the admin HTTP handler (served on ADMIN_ADDR).
+// Engine builds the admin HTTP handler: /admin/... on the API's port, or a listener of its own (ADMIN_ADDR).
 func (s *Service) Engine() *gin.Engine {
 	e := httpx.NewEngine(s.log, s.cfg.Admin.ConsoleOrigins, s.cfg.TrustedProxies, s.cfg.Lambda)
 	e.GET("/healthz", func(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) })
@@ -189,7 +189,7 @@ func (s *Service) Engine() *gin.Engine {
 	r := router{g: root.Group("", s.middleware()), s: s}
 	s.routes(r)
 	if s.cfg.IsLocal() {
-		api.Docs(e, api.Admin)
+		api.Docs(e.Group("/admin"), api.Admin)
 	}
 	return e
 }

@@ -3,8 +3,9 @@ info:
   title: Tthoron API
   version: "1"
   description: |
-    The public API used by the web and mobile apps (`app.http_addr`, default `:1000`).
-    The admin console API is described separately and served by the admin listener.
+    The public API. The web app calls `/v1/...`. The mobile app calls the same operations with a `/mobile`
+    prefix, `/mobile/v1/...`: choose that server below to try them.
+    The admin console API is described separately, at `/admin/docs`.
 
     **Units.** `*_mc` is millicredits (1,000 = 1 credit). `*_poisha` is Bangladeshi poisha (100 = ৳1).
 
@@ -14,7 +15,8 @@ info:
     **Errors** are `application/problem+json` with a stable `code`.
     Request bodies are limited to 1 MB and unknown fields are rejected.
 servers:
-  - { url: /, description: This server }
+  - { url: /, description: Web and others }
+  - { url: /mobile, description: "Mobile app (not for /healthz, /readyz and the test checkout)" }
 tags:
   - { name: Health }
   - { name: Auth }

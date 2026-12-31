@@ -108,7 +108,7 @@ func Check(t *testing.T, spec []byte, routes gin.RoutesInfo) map[string]string {
 
 	served := map[string]bool{}
 	for _, r := range routes {
-		if r.Path == "/docs" || strings.HasPrefix(r.Path, "/docs/") {
+		if isDocs(r.Path) {
 			continue
 		}
 		key := r.Method + " " + Template(r.Path)
@@ -127,5 +127,10 @@ func Check(t *testing.T, spec []byte, routes gin.RoutesInfo) map[string]string {
 
 // HasDocs reports whether the Swagger UI routes are registered.
 func HasDocs(routes gin.RoutesInfo) bool {
-	return slices.ContainsFunc(routes, func(r gin.RouteInfo) bool { return strings.HasPrefix(r.Path, "/docs") })
+	return slices.ContainsFunc(routes, func(r gin.RouteInfo) bool { return isDocs(r.Path) })
+}
+
+func isDocs(path string) bool {
+	path = strings.TrimPrefix(path, "/admin")
+	return path == "/docs" || strings.HasPrefix(path, "/docs/")
 }

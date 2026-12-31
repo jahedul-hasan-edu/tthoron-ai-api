@@ -20,7 +20,7 @@ func TestPublicContractMatchesRoutes(t *testing.T) {
 		cfg.JWT.Priv = ed25519.NewKeyFromSeed(make([]byte, 32))
 		setupMu.Lock() // the admin route table is package-level state
 		defer setupMu.Unlock()
-		return wire(cfg, quiet, nil, redisx.NewMemory()).servers["api"].Handler.(*gin.Engine).Routes()
+		return wire(cfg, quiet, nil, redisx.NewMemory()).public.Routes()
 	}
 	local := routes("local") // includes the fake payment routes
 	apitest.Check(t, api.Public, local)

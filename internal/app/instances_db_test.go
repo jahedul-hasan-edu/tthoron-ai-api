@@ -96,6 +96,7 @@ func newDatabase(t *testing.T) (dsn string, pool *pgxpool.Pool) {
 func testConfig(dsn string) config.Config {
 	var cfg config.Config
 	cfg.Env, cfg.Serve, cfg.StateStore = "local", config.ServeAll, "postgres"
+	cfg.HTTPAddr, cfg.Admin.Addr = ":1000", ":9090" // separate listeners
 	cfg.DB.DSN, cfg.DB.MaxConns, cfg.DB.Pooler = dsn, 2, config.PoolerTransaction
 	cfg.JWT.KID, cfg.JWT.Priv = "k1", ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32))
 	cfg.OTPPepper = bytes.Repeat([]byte{2}, 32)

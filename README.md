@@ -29,8 +29,13 @@ go run ./cmd/migrate seed
 go run ./cmd/api
 ```
 
-- API: http://localhost:1000 (docs at [/docs](http://localhost:1000/docs))
-- Admin API: http://localhost:9090 (docs at [/docs](http://localhost:9090/docs))
+Everything runs on http://localhost:1000:
+
+| Used by | Path | Docs |
+|---|---|---|
+| Web and others | `/v1/...` | [/docs](http://localhost:1000/docs) |
+| Mobile app | `/mobile/v1/...` | the same as `/v1` |
+| Admin console | `/admin/v1/...` | [/admin/docs](http://localhost:1000/admin/docs) |
 
 ## Migrate
 

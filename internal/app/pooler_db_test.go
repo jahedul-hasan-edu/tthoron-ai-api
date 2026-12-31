@@ -50,7 +50,7 @@ func exercise(t *testing.T, mode config.PoolerMode) (log []string) {
 	cfg := testConfig(dsn)
 	cfg.DB.Pooler = mode
 	a := newApp(t, cfg)
-	pub, adm := a.servers["api"].Handler.(*gin.Engine), a.servers["admin api"].Handler.(*gin.Engine)
+	pub, adm := a.public, a.adminAPI
 	api, console := instance{httptest.NewServer(pub), a}, instance{httptest.NewServer(adm), a}
 	t.Cleanup(api.Close)
 	t.Cleanup(console.Close)

@@ -3,7 +3,7 @@ info:
   title: Tthoron Admin API
   version: "1"
   description: |
-    The operator console API, on its own listener (`admin.addr`, default `:9090`).
+    The operator console API. It shares the port of the public API, unless `admin.addr` gives it its own.
 
     **Units.** `*_mc` is millicredits (1,000 = 1 credit). `*_poisha` is Bangladeshi poisha (100 = ৳1).
 

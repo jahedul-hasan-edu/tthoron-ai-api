@@ -15,7 +15,7 @@
   crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <script>
   // validatorUrl null: never send the spec to the online validator.
-  SwaggerUIBundle({ url: "/docs/openapi.yaml", dom_id: "#ui", deepLinking: true, validatorUrl: null });
+  SwaggerUIBundle({ url: location.pathname.replace(/\/$/, "") + "/openapi.yaml", dom_id: "#ui", deepLinking: true, validatorUrl: null });
 </script>
 </body>
 </html>

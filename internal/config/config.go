@@ -122,7 +122,7 @@ type Env struct {
 	OTPPepper string `env:"OTP_PEPPER" cfg:"auth.otp_pepper"`
 
 	TrustedProxies     string `env:"TRUSTED_PROXIES" cfg:"app.trusted_proxies"`
-	AdminAddr          string `env:"ADMIN_ADDR" cfg:"admin.addr" default:":9090"`
+	AdminAddr          string `env:"ADMIN_ADDR" cfg:"admin.addr"` // empty = the same port as the API
 	AdminJWTSeed       string `env:"ADMIN_JWT_ED25519_SEED" cfg:"admin.jwt_ed25519_seed"`
 	AdminTOTPKey       string `env:"ADMIN_TOTP_KEY" cfg:"admin.totp_key"`
 	AdminAllowedCIDRs  string `env:"ADMIN_ALLOWED_CIDRS" cfg:"admin.allowed_cidrs"`

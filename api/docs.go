@@ -11,7 +11,7 @@ import (
 )
 
 var (
-	// Public describes the listener on app.http_addr, Admin the one on admin.addr.
+	// Public describes /v1 (also served as /mobile/v1), Admin describes /admin/v1.
 	//go:embed public.yaml
 	Public []byte
 	//go:embed admin.yaml
@@ -21,7 +21,7 @@ var (
 	page []byte
 )
 
-// Docs serves Swagger UI at /docs and spec at /docs/openapi.yaml. Register it in local and dev only.
+// Docs serves Swagger UI at /docs and spec at /docs/openapi.yaml, below the group's path. Register it in local and dev only.
 func Docs(r gin.IRoutes, spec []byte) {
 	r.GET("/docs", func(c *gin.Context) { c.Data(http.StatusOK, "text/html; charset=utf-8", page) })
 	r.GET("/docs/openapi.yaml", func(c *gin.Context) { c.Data(http.StatusOK, "text/yaml; charset=utf-8", spec) })

@@ -2,6 +2,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -41,6 +42,8 @@ type App struct {
 	admin      *admin.Service
 	smsBalance func(ctx context.Context) (float64, error) // nil when SMS is off
 	servers    map[string]*http.Server                    // the listeners picked by app.serve
+	public     *gin.Engine
+	adminAPI   *gin.Engine // nil when app.serve is api
 }
 
 func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error) {
@@ -136,13 +139,23 @@ func wire(cfg config.Config, log *slog.Logger, d *db.DB, r redisx.Store) *App {
 	}
 
 	servers := map[string]*http.Server{}
-	if cfg.Serve != config.ServeAdmin {
-		servers["api"] = newServer(cfg.HTTPAddr, engine)
-	}
+	var adminAPI *gin.Engine
 	if cfg.Serve != config.ServeAPI {
-		servers["admin api"] = newServer(cfg.Admin.Addr, adm.Engine())
+		adminAPI = adm.Engine()
 	}
-	return &App{cfg: cfg, log: log, db: d, rdb: r, credit: crd, chat: ch, admin: adm, smsBalance: smsBalance, servers: servers}
+	adminAddr := cmp.Or(cfg.Admin.Addr, cfg.HTTPAddr)
+	switch {
+	case cfg.Serve == config.ServeAdmin:
+		servers["admin api"] = newServer(adminAddr, adminAPI)
+	case adminAPI == nil:
+		servers["api"] = newServer(cfg.HTTPAddr, onePort(engine, nil))
+	case adminAddr == cfg.HTTPAddr:
+		servers["api"] = newServer(cfg.HTTPAddr, onePort(engine, adminAPI))
+	default:
+		servers["api"] = newServer(cfg.HTTPAddr, onePort(engine, nil))
+		servers["admin api"] = newServer(adminAddr, adminAPI)
+	}
+	return &App{public: engine, adminAPI: adminAPI, cfg: cfg, log: log, db: d, rdb: r, credit: crd, chat: ch, admin: adm, smsBalance: smsBalance, servers: servers}
 }
 
 func newServer(addr string, h http.Handler) *http.Server {
